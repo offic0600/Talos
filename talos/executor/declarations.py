@@ -166,8 +166,57 @@ def _substitute(template: str, task: Any) -> str:
     return result
 
 
-def _extract_repo(task: Any) -> str:
-    """Extract repo URL from task.
+def parse_binding_block(body: str) -> dict[str, str]:
+    """Parse the ``---talos---`` YAML binding block from a task body (E1, A1).
+
+    The binding block is a YAML fragment delimited by ``---talos---`` and
+    ``---``. It carries executor-injected binding params (repo, tenant,
+    platform_id, platform_url, proposal_of, etc.) that the instance must
+    read and must not alter.
+
+    Returns a flat dict of string→string. Returns ``{}`` if no binding block
+    is found.
+    """
+    m = re.match(r"^---talos---\s*\n(.*?)\n---\s*(?:\n|$)", body, re.DOTALL)
+    if not m:
+        return {}
+    try:
+        data = yaml.safe_load(m.group(1))
+    except yaml.YAMLError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    # Flatten to string→string (YAML may parse values as int/bool)
+    return {k: str(v) for k, v in data.items() if v is not None}
+
+
+def extract_bindings(task: Any) -> dict[str, str]:
+    """Extract all binding params from a task (E1).
+
+    Reads the ``---talos---`` binding block first, then falls back to
+    legacy sources (``repo:`` line, task.tenant attribute) for
+    backward compatibility.
+    """
+    body = getattr(task, "body", None) or ""
+    bindings = parse_binding_block(body)
+
+    # Legacy fallback for repo: if not in binding block
+    if "repo" not in bindings:
+        repo = _extract_repo_legacy(task)
+        if repo:
+            bindings["repo"] = repo
+
+    # Legacy fallback for tenant: if not in binding block
+    if "tenant" not in bindings:
+        tenant = getattr(task, "tenant", None)
+        if tenant:
+            bindings["tenant"] = tenant
+
+    return bindings
+
+
+def _extract_repo_legacy(task: Any) -> str:
+    """Legacy repo extraction (pre-binding-block format).
 
     Tries in order:
       1. body line starting with ``repo:``
@@ -180,7 +229,6 @@ def _extract_repo(task: Any) -> str:
         if line.lower().startswith("repo:"):
             return line.split(":", 1)[1].strip()
     # v2.2: also extract URL from natural-language body text
-    import re
     url_match = re.search(r'(https?://[^\s]+\.git)', body)
     if url_match:
         return url_match.group(1)
@@ -188,6 +236,24 @@ def _extract_repo(task: Any) -> str:
     if wp and "://" in wp:
         return wp
     return ""
+
+
+def _extract_repo(task: Any) -> str:
+    """Extract repo URL from task (E1: binding block first, legacy fallback).
+
+    Tries in order:
+      1. ``---talos---`` binding block ``repo`` field
+      2. body line starting with ``repo:`` (legacy)
+      3. first ``https://`` URL ending in ``.git`` in body (v2.2)
+      4. workspace_path attribute
+    """
+    body = getattr(task, "body", None) or ""
+    # E1: check binding block first
+    bindings = parse_binding_block(body)
+    if "repo" in bindings:
+        return bindings["repo"]
+    # Legacy fallback
+    return _extract_repo_legacy(task)
 
 
 def load_declarations(skills: Optional[list[str]], task: Any = None) -> Declaration:
