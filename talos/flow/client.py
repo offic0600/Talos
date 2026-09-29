@@ -89,14 +89,23 @@ class FlowClient:
     async def list_issue_attachments(self, identifier: str) -> list[dict]:
         """List attachments for a Flow issue by its identifier (e.g. XN3RJ-75756).
 
+        Flow MCP doesn't have a dedicated list_attachments tool — attachments
+        are returned as part of list_issues results. This method calls
+        list_issues with the identifier and extracts the attachments array.
+
         Returns the raw attachment list from Flow. Does NOT filter —
         use ``list_issue_attachments_excluding_uri_list`` for filtered results.
 
         Raises:
             RuntimeError: on connection failure or MCP error.
         """
-        result = await self._call_tool("list_attachments", {"issue": identifier})
-        return self._parse_attachments_result(result)
+        # Flow's list_issues takes a 'query' parameter; we search by identifier
+        result = await self._call_tool("list_issues", {"query": identifier, "limit": 1})
+        issues = self._parse_issues_result(result)
+        if not issues:
+            return []
+        issue = issues[0]
+        return issue.get("attachments", []) or []
 
     async def list_issue_attachments_excluding_uri_list(self, identifier: str) -> list[dict]:
         """List attachments, excluding text/uri-list (external links).
@@ -109,6 +118,32 @@ class FlowClient:
             att for att in all_attachments
             if att.get("contentType") != "text/uri-list"
         ]
+
+    @staticmethod
+    def _parse_issues_result(result: Any) -> list[dict]:
+        """Parse MCP call_tool result into a list of issue dicts."""
+        if result is None:
+            return []
+
+        if hasattr(result, "content") and result.content:
+            for block in result.content:
+                text = getattr(block, "text", None) or (block if isinstance(block, str) else None)
+                if text:
+                    try:
+                        data = json.loads(text)
+                        if isinstance(data, dict) and "issues" in data:
+                            return data["issues"]
+                        if isinstance(data, list):
+                            return data
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+
+        if hasattr(result, "structuredContent") and result.structuredContent:
+            data = result.structuredContent
+            if isinstance(data, dict) and "issues" in data:
+                return data["issues"]
+
+        return []
 
     @staticmethod
     def _parse_attachments_result(result: Any) -> list[dict]:

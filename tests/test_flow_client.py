@@ -1,6 +1,6 @@
 """Tests for talos.flow.client — Flow MCP read-only client.
 
-Fake MCP server via mock ClientSession; no real network calls.
+Fake MCP server via mock _call_tool; no real network calls.
 """
 from __future__ import annotations
 
@@ -36,6 +36,13 @@ class TestFlowClientInit:
                 os.environ.pop("TALOS_FLOW_URL", None)
 
 
+def _make_issues_result(issues):
+    """Build a fake MCP call_tool result with issues JSON."""
+    fake_result = MagicMock()
+    fake_result.content = [MagicMock(text=json.dumps({"issues": issues}))]
+    return fake_result
+
+
 class TestListIssueAttachments:
     """FlowClient.list_issue_attachments(identifier)."""
 
@@ -43,18 +50,14 @@ class TestListIssueAttachments:
         """list_issue_attachments returns a list of attachment dicts."""
         client = FlowClient(server_url="https://example.com/mcp")
 
-        # Fake MCP session response
         fake_attachments = [
             {"id": "link_1", "title": "report.pdf",
              "contentType": "application/pdf", "url": "https://x/file1", "size": 1024},
             {"id": "link_2", "title": "external-link",
              "contentType": "text/uri-list", "url": "https://x/link", "size": 0},
         ]
-        # MCP call_tool returns a result with content blocks
-        fake_result = MagicMock()
-        fake_result.content = [
-            MagicMock(text=json.dumps({"attachments": fake_attachments}))
-        ]
+        fake_issues = [{"identifier": "XN3RJ-75756", "attachments": fake_attachments}]
+        fake_result = _make_issues_result(fake_issues)
 
         with patch.object(client, "_call_tool", new=AsyncMock(return_value=fake_result)):
             attachments = asyncio.run(client.list_issue_attachments("XN3RJ-75756"))
@@ -76,8 +79,19 @@ class TestListIssueAttachments:
         """Returns empty list when issue has no attachments."""
         client = FlowClient(server_url="https://example.com/mcp")
 
-        fake_result = MagicMock()
-        fake_result.content = [MagicMock(text=json.dumps({"attachments": []}))]
+        fake_issues = [{"identifier": "XN3RJ-99999", "attachments": []}]
+        fake_result = _make_issues_result(fake_issues)
+
+        with patch.object(client, "_call_tool", new=AsyncMock(return_value=fake_result)):
+            attachments = asyncio.run(client.list_issue_attachments("XN3RJ-99999"))
+
+        assert attachments == []
+
+    def test_returns_empty_list_when_issue_not_found(self):
+        """Returns empty list when issue doesn't exist."""
+        client = FlowClient(server_url="https://example.com/mcp")
+
+        fake_result = _make_issues_result([])
 
         with patch.object(client, "_call_tool", new=AsyncMock(return_value=fake_result)):
             attachments = asyncio.run(client.list_issue_attachments("XN3RJ-99999"))
@@ -97,11 +111,8 @@ class TestExcludeUriList:
             {"title": "link.txt", "contentType": "text/uri-list"},
             {"title": "img.png", "contentType": "image/png"},
         ]
-
-        fake_result = MagicMock()
-        fake_result.content = [
-            MagicMock(text=json.dumps({"attachments": all_attachments}))
-        ]
+        fake_issues = [{"identifier": "XN3RJ-75756", "attachments": all_attachments}]
+        fake_result = _make_issues_result(fake_issues)
 
         with patch.object(client, "_call_tool", new=AsyncMock(return_value=fake_result)):
             filtered = asyncio.run(

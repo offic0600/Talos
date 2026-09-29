@@ -346,8 +346,17 @@ def _adjudicate_exited(conn: Any) -> None:
             continue
 
         # Adjudicate
+        # E4: Extract platform_id from task binding block (E1 parse_binding_block)
+        platform_id = ""
         try:
-            verdict = adjudicate(task_id, run_id, bundle, decl)
+            from talos.executor.declarations import extract_bindings
+            bindings = extract_bindings(task)
+            platform_id = bindings.get("platform_id", "")
+        except Exception:
+            pass
+
+        try:
+            verdict = adjudicate(task_id, run_id, bundle, decl, platform_id=platform_id)
         except Exception as e:
             log_event("error", task_id=task_id, run_id=run_id,
                       msg=f"adjudicate failed: {e}")
