@@ -306,10 +306,23 @@ def finalize(
         metadata = verdict.as_dict()
         metadata["degraded"] = True
         metadata["degraded_checks"] = verdict.defects
+        # E6: Append verified artifacts to degraded summary too
+        degraded_summary = f"⚠️ 降级放行: {'; '.join(verdict.defects[:3])}\n\n{verdict.summary[:1500]}"
+        if verdict.artifacts:
+            art_lines = []
+            for art in verdict.artifacts:
+                if isinstance(art, dict) and art.get("kind") == "git_branch":
+                    art_lines.append(
+                        f"分支: {art.get('repo', '')}/-/tree/{art.get('branch', '')}"
+                    )
+                elif isinstance(art, dict) and art.get("kind") == "platform_attachment":
+                    art_lines.append(f"附件: {art.get('name', art.get('path', ''))}")
+            if art_lines:
+                degraded_summary = f"{degraded_summary}\n\n已验证制品：\n" + "\n".join(art_lines)
         try:
             kernel_ok = kb.complete_task(
                 conn, task_id,
-                summary=f"⚠️ 降级放行: {'; '.join(verdict.defects[:3])}\n\n{verdict.summary[:1500]}",
+                summary=degraded_summary,
                 metadata=metadata,
                 expected_run_id=run_id,
             )
