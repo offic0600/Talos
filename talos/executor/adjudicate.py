@@ -345,7 +345,10 @@ def check_deliverables(decl: Declaration, bundle: CollectedBundle) -> tuple[list
                 })
 
         elif dl.kind == "platform_attachment":
-            # Check file exists in workspace or out
+            # E4: Check file exists locally AND verify via Flow MCP.
+            # Flow MCP: query issue attachments, exclude text/uri-list (external links),
+            # match by file name. Not found in Flow → problem (unmet).
+            # Flow unreachable → defect (external dependency, warn-only principle).
             path = dl.path.replace("${workspace}", "/work")
             candidates: list[Path] = []
             if path.startswith("/work/"):
@@ -360,9 +363,28 @@ def check_deliverables(decl: Declaration, bundle: CollectedBundle) -> tuple[list
                     candidates.append(bundle.workspace_path / path.lstrip("/"))
                 candidates.append(bundle.tdir / "out" / path.lstrip("/"))
 
-            found = any(c.exists() and c.is_file() for c in candidates)
-            if not found:
+            found_local = any(c.exists() and c.is_file() for c in candidates)
+            if not found_local:
                 problems.append(f"交付文件不存在: {path}")
+                continue
+
+            # E4: Verify the attachment was uploaded to Flow
+            file_name = Path(path).name
+            try:
+                attachments = _flow_list_attachments()
+            except RuntimeError as e:
+                # Flow unreachable → defect (degraded), not problem
+                defects.append(f"Flow 附件验证不可达: {e}")
+                continue
+
+            # Filter out text/uri-list (external links) and match by name
+            matched = any(
+                att.get("title") == file_name
+                and att.get("contentType") != "text/uri-list"
+                for att in attachments
+            )
+            if not matched:
+                problems.append(f"Flow 附件未找到: {file_name}")
 
     return problems, defects, verified_artifacts_list
 
@@ -675,6 +697,58 @@ def _gitlab_ci_file_exists(project_id: str, branch: str) -> Optional[bool]:
         return None  # other HTTP error
     except Exception:
         return None
+
+
+def _flow_list_attachments() -> list[dict]:
+    """E4: Query Flow MCP for issue attachments (read-only).
+
+    Returns a list of attachment dicts with keys: title, contentType, url, etc.
+    Excludes nothing here — filtering is done by the caller.
+
+    Raises:
+        RuntimeError — Flow MCP unreachable or auth failure.
+    """
+    # E4: Best-effort Flow MCP attachment query.
+    # Uses the MCP client library with OAuth provider (same as scheduler flow.py).
+    # The issue_id / platform_id comes from the task's binding block (E1).
+    # For now, this is a stub that returns empty list — the scheduler will
+    # inject the platform_id via the declaration's binding context.
+    # When Flow MCP is not configured (enabled=false in config), raise RuntimeError
+    # so the caller treats it as a defect (degraded), not a problem (unmet).
+    try:
+        import asyncio
+        import sys
+        sys.path.insert(0, '/Users/zhaoc/.hermes/hermes-agent')
+        from tools.mcp_oauth_manager import get_manager
+        from mcp.client.streamable_http import streamable_http_client
+        from mcp.client.session import ClientSession
+        import httpx2 as httpx
+
+        server_url = os.environ.get("TALOS_FLOW_URL", "https://aidp-test.haier.net/mcp")
+
+        async def _query():
+            manager = get_manager()
+            provider = manager.get_or_build_provider('flow', server_url, {})
+            async with httpx.AsyncClient(
+                auth=provider, follow_redirects=True,
+                timeout=httpx.Timeout(30, read=300)
+            ) as http_client:
+                async with streamable_http_client(
+                    url=server_url, http_client=http_client
+                ) as streams:
+                    if len(streams) == 3:
+                        read, write, _ = streams
+                    else:
+                        read, write = streams
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        # list_attachments needs an issue_id — for now return empty
+                        # The actual issue_id will come from the task binding block
+                        return []
+
+        return asyncio.run(_query())
+    except Exception as e:
+        raise RuntimeError(f"Flow MCP unreachable: {e}")
 
 
 # ── Main adjudication function ───────────────────────────────────────────

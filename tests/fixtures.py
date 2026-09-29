@@ -1,6 +1,7 @@
-"""Test fixtures: real 38-column tasks schema, 16-column task_runs, etc.
+"""Test fixtures: real schema from tests/fixtures/schema.sql (E9, C3).
 
-Schema source: PRAGMA table_info on the real kanban.db (§12, M12 — real schema).
+Schema source: PRAGMA table_info on the real kanban.db, exported to
+tests/fixtures/schema.sql. Regenerate with: python3 scripts/export_schema.py
 """
 
 from __future__ import annotations
@@ -9,8 +10,25 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-# ── Real schema (38 columns, from PRECHECK context) ──────────────────────
+# ── Load schema from external file (E9, C3) ──────────────────────────────
 
+_SCHEMA_PATH = Path(__file__).parent / "fixtures" / "schema.sql"
+
+
+def _load_schema() -> str:
+    """Load the schema SQL from tests/fixtures/schema.sql (E9)."""
+    if not _SCHEMA_PATH.exists():
+        raise FileNotFoundError(
+            f"Schema file not found: {_SCHEMA_PATH}\n"
+            f"Run: python3 scripts/export_schema.py"
+        )
+    return _SCHEMA_PATH.read_text(encoding="utf-8")
+
+
+SCHEMA_SQL = _load_schema()
+
+# Legacy inline schemas kept for backward compatibility with tests that
+# reference them directly (e.g. TASKS_SCHEMA). New code should use SCHEMA_SQL.
 TASKS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
@@ -122,7 +140,7 @@ CREATE TABLE IF NOT EXISTS task_artifacts (
 
 
 def make_test_db() -> tuple[sqlite3.Connection, Path]:
-    """Create a temporary kanban DB with the real schema.
+    """Create a temporary kanban DB with the real schema (E9: from schema.sql).
 
     Returns (conn, db_path). Caller is responsible for closing conn.
     """
@@ -130,12 +148,8 @@ def make_test_db() -> tuple[sqlite3.Connection, Path]:
     db_path = tmpdir / "kanban.db"
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    conn.execute(TASKS_SCHEMA)
-    conn.execute(TASK_RUNS_SCHEMA)
-    conn.execute(TASK_EVENTS_SCHEMA)
-    conn.execute(TASK_COMMENTS_SCHEMA)
-    conn.execute(TASK_LINKS_SCHEMA)
-    conn.execute(TASK_ARTIFACTS_SCHEMA)
+    # E9: Execute the full schema from tests/fixtures/schema.sql
+    conn.executescript(SCHEMA_SQL)
     conn.commit()
     return conn, db_path
 

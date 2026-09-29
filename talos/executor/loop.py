@@ -28,6 +28,7 @@ from talos.executor.collect import collect
 from talos.executor.constants import (
     DEFAULT_FAILURE_LIMIT,
     EXECUTOR_AUTHOR,
+    HOME,
     TALOS_HOME,
     TALOS_MAX_SPAWN,
     TICK_INTERVAL,
@@ -69,6 +70,27 @@ def _start_alive_thread(stop_event: threading.Event) -> threading.Thread:
     except OSError:
         pass
     return t
+
+
+def acquire_dispatcher_lock(lock_path: Path | None = None) -> int | None:
+    """Acquire exclusive flock on .dispatcher.lock (E3, A5/I18).
+
+    Uses ``fcntl.flock(LOCK_EX|LOCK_NB)`` — non-blocking.
+    Returns the fd on success (keep it open to hold the lock).
+    Returns None if the lock is already held by another process.
+    """
+    import fcntl
+
+    if lock_path is None:
+        lock_path = HOME / "kanban" / ".dispatcher.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        # Lock held by another process
+        return None
 
 
 def _kernel_recycle_reason(conn: Any, run_id: int) -> Optional[str]:
@@ -481,6 +503,19 @@ def tick(conn: Any, spawn_fn: Optional[Any] = None) -> None:
         "reason": dispatch_summary["reason"],
     })
 
+    # E7: warn if tick took >60s (indicates stuck adjudication or slow dispatch)
+    _check_tick_slow(elapsed_ms)
+
+
+def _check_tick_slow(elapsed_ms: float) -> None:
+    """E7: Log a warn event if a tick took more than 60 seconds.
+
+    A tick >60s usually means adjudication is stuck on a slow GitLab API
+    poll or a long CI pipeline wait — worth alerting so it's not silent.
+    """
+    if elapsed_ms > 60000:
+        log_event("warn", msg=f"tick_slow: {elapsed_ms:.0f}ms > 60000ms threshold")
+
 
 def _self_check(
     worker_image: str,
@@ -729,6 +764,19 @@ def run_executor(
     # HTTP 401/403 for GitLab remains hard fail (token misconfiguration).
     # Each result is printed; any hard failure exits immediately.
     _self_check(WORKER_IMAGE, KANBAN_DB, GITLAB_URL)
+
+    # ── E3: Dispatcher lock (fcntl.flock) ────────────────────────────
+    # Acquire exclusive lock on .dispatcher.lock; hard fail if held.
+    _dispatcher_lock_fd = acquire_dispatcher_lock()
+    if _dispatcher_lock_fd is None:
+        lock_path = HOME / "kanban" / ".dispatcher.lock"
+        print(
+            f"[talos-executor] self-check: FAIL — "
+            f"dispatcher lock {lock_path} is held by another process"
+        )
+        print("[talos-executor] hint: another executor instance may be running")
+        sys.exit(1)
+    print(f"[talos-executor] dispatcher lock: OK")
 
     # Cleanup orphan tokens at startup (§8, M19) — best-effort, non-blocking.
     # If GitLab is unreachable, the executor still starts and processes local

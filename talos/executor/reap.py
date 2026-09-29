@@ -201,7 +201,7 @@ def reap_orphans() -> None:
                 worker_pid = row["worker_pid"] if "worker_pid" in row.keys() else None
                 if worker_pid is None:
                     # Sentinel PID cleared by kernel — orphan
-                    _kill_container(ctr["name"], task_id, run_id, reason="sentinel_dead")
+                    _kill_container(ctr["name"], task_id, run_id, reason="worker_pid_cleared")
                     continue
 
                 # Check if PID is alive
@@ -209,7 +209,7 @@ def reap_orphans() -> None:
                     os.kill(int(worker_pid), 0)
                 except (ProcessLookupError, ValueError, PermissionError):
                     # PID is dead — orphan
-                    _kill_container(ctr["name"], task_id, run_id, reason="sentinel_dead")
+                    _kill_container(ctr["name"], task_id, run_id, reason="worker_pid_cleared")
         except Exception as e:
             log_event("error", task_id=task_id, run_id=run_id,
                       msg=f"reap_orphans check failed: {e}")
