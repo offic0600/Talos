@@ -124,11 +124,23 @@ def _create_subtasks(conn: Any, task_id: str, verdict: Verdict) -> None:
         if not title:
             continue
         try:
+            # E2: Build body with binding block (proposal_of) + suggestion line.
+            # Skills are NOT passed through — subtask goes to triage for human
+            # to decide which skills to assign (I6/§6 E2).
+            original_body = st.get("body") or ""
+            skills_str = ", ".join(st.get("skills", [])) if st.get("skills") else "（无）"
+            binding_block = (
+                f"---talos---\n"
+                f"proposal_of: {task_id}\n"
+                f"---\n\n"
+            )
+            body = f"{binding_block}{original_body}\n\n实例建议组件：{skills_str}"
             child_id = create_task(
                 conn,
                 title=title,
-                body=st.get("body"),
-                skills=st.get("skills", []),
+                body=body,
+                skills=[],
+                triage=True,
                 created_by=f"{EXECUTOR_AUTHOR}(via {task_id})",
             )
             link_tasks(conn, task_id, child_id)
