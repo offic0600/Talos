@@ -14,7 +14,10 @@ completion_contract:
 deliverables:
   - kind: platform_attachment
     path: "${workspace}/docs/spec.md"
-requires: []
+requires:
+  - platform_id
+credentials:
+  - kind: platform
 ---
 
 # talos-doc-demo
@@ -26,7 +29,15 @@ markdown document based on the requirements in the kanban task body.
 
 1. Read the task body for the documentation requirements.
 2. Write `docs/spec.md` containing the specification.
-3. Write the result file at `/task/out/result.json` (see format below).
+3. Upload `docs/spec.md` as an attachment to the Flow issue identified by `platform_id`
+   (from the `---talos---` binding block in the task body).
+   - Use the `create_attachment` Flow MCP tool with:
+     - `issue`: the `platform_id` value (e.g. `XN3RJ-75756`)
+     - `filename`: `spec.md`
+     - `contentType`: `text/markdown`
+     - `base64Content`: base64-encoded file contents
+     - `sha256`: SHA-256 hex digest of the file bytes
+4. Write the result file at `/task/out/result.json` (see format below).
 
 ## Result file format
 
@@ -50,4 +61,5 @@ markdown document based on the requirements in the kanban task body.
 - Do NOT attempt to operate the kanban board — you do not have kanban tools.
 - No git push or CI pipeline is required for this task type.
 - The executor will verify that `docs/spec.md` exists and meets the minimum byte requirement.
-- Platform attachment upload will be handled in a future batch; for now, the file must exist in the workspace.
+- The executor will verify the file was uploaded as a Flow attachment via Flow MCP (E4).
+- The `platform_id` in the binding block is the Flow issue identifier.
