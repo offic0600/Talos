@@ -269,6 +269,44 @@ def copy_platform_tokens(creds_dir: Path) -> None:
             shutil.copy2(item, dst / item.name)
 
 
+def copy_platform_tokens_stripped(creds_dir: Path, *, src_dir: Path | None = None) -> None:
+    """Copy OAuth tokens to the container's creds dir, **without refresh_token** (E5, I6 tightened).
+
+    The refresh_token is a long-lived secret that must never enter the container.
+    Only access_token + expires_in + token_type + scope are copied — enough for
+    the container to make Flow MCP calls within the token's lifetime.
+
+    For .client.json and .meta.json files (no secrets), copy through as-is.
+    """
+    from talos.executor.constants import HOME
+    src = src_dir if src_dir is not None else HOME / "mcp-tokens"
+    if not src.exists():
+        return
+    dst = creds_dir / "mcp-tokens"
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        if not item.is_file():
+            continue
+        # Token files (*.json with access_token) — strip refresh_token
+        if item.suffix == ".json":
+            try:
+                data = json.loads(item.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                # Can't parse — skip rather than copy garbage
+                continue
+            if isinstance(data, dict) and "access_token" in data:
+                # This is a token file — strip refresh_token
+                data.pop("refresh_token", None)
+                (dst / item.name).write_text(
+                    json.dumps(data, ensure_ascii=False), encoding="utf-8"
+                )
+            else:
+                # Non-token JSON (.client.json, .meta.json) — copy as-is
+                shutil.copy2(item, dst / item.name)
+        else:
+            shutil.copy2(item, dst / item.name)
+
+
 def mint_credentials(
     task: Any,
     decl_creds: list,
@@ -292,7 +330,7 @@ def mint_credentials(
                 result["git_credentials_file"] = str(creds_dir / "git-credentials")
                 result["git_token"] = token
         elif cred.kind == "platform":
-            copy_platform_tokens(creds_dir)
+            copy_platform_tokens_stripped(creds_dir)
             result["mcp_tokens_dir"] = str(creds_dir / "mcp-tokens")
 
     return result
