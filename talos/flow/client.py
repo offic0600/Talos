@@ -139,7 +139,7 @@ class FlowClient:
             raise RuntimeError("Flow 返回 None，无法解析 issues")
 
         # v1.1 R4: check is_error before parsing — raise with original text
-        if hasattr(result, "is_error") and result.is_error:
+        if getattr(result, "is_error", None) is True:
             err_text = ""
             if hasattr(result, "content") and result.content:
                 for block in result.content:
