@@ -73,8 +73,8 @@ except RuntimeError:
 #: Scheduler author tag for kanban comments.
 SCHEDULER_AUTHOR = "talos-scheduler"
 
-#: Max writeback retry rounds before alert comment (§5).
-WRITEBACK_ALERT_THRESHOLD = 10  # ~5 minutes at 30s tick
+#: Writeback alert timeout in seconds (§5, v1.1 — was WRITEBACK_ALERT_THRESHOLD).
+WRITEBACK_ALERT_TIMEOUT_SECONDS = 300
 
 
 # ── Event log ────────────────────────────────────────────────────────────

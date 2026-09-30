@@ -156,21 +156,25 @@ def _check_writeback_alert(
     task_id: str,
     platform_id: str,
     wb_kind: str,
-    failure_count: int,
     now_fn=time.time,
+    first_failure_time: Optional[float] = None,
 ) -> None:
-    """I19: if writeback has been failing for ~5 minutes, write one alert comment.
+    """I19 (v1.1): if writeback has been failing for ≥300 seconds, write one alert comment.
 
     The alert is written once — a comment containing '[调度器] 回写告警' marks it done.
+    Uses time-based threshold (300s) instead of failure count.
     """
     from hermes_cli.kanban_db import add_comment
     from talos.scheduler.board import get_task_comments
     import sqlite3
-    from talos.scheduler.constants import KANBAN_DB
+    from talos.scheduler.constants import KANBAN_DB, WRITEBACK_ALERT_TIMEOUT_SECONDS
 
-    # Only alert after 5 consecutive failures (roughly 5 min at 1 tick/sec,
-    # or ~10 ticks at 30s — we use the failure_count parameter)
-    if failure_count < 5:
+    if first_failure_time is None:
+        return
+
+    now = now_fn()
+    elapsed = now - first_failure_time
+    if elapsed < WRITEBACK_ALERT_TIMEOUT_SECONDS:
         return
 
     # Check if alert already written
@@ -182,7 +186,7 @@ def _check_writeback_alert(
     except Exception:
         pass
 
-    alert = (f"[调度器] 回写告警：{wb_kind} 回写已连续失败 {failure_count} 次，"
+    alert = (f"[调度器] 回写告警：{wb_kind} 回写已连续失败 {int(elapsed)} 秒，"
              f"需求 {platform_id}。请检查 Flow MCP 可用性。")
     try:
         if KANBAN_DB is None:
@@ -194,6 +198,6 @@ def _check_writeback_alert(
         finally:
             conn.close()
         log_event("writeback_alert", platform_id=platform_id,
-                  writeback_kind=wb_kind, failure_count=failure_count)
+                  writeback_kind=wb_kind, elapsed_seconds=int(elapsed))
     except Exception as e:
         log_event("error", msg=f"failed to write writeback alert: {e}")
