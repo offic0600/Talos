@@ -467,8 +467,11 @@ class TestSchedulerLoopWritebackRetry:
             assert len(writeback_comments) == 0, "no writeback marker should exist"
             conn.close()
 
-            # Simulate 5 consecutive failures → alert should be written
-            _check_writeback_alert(task_id, "XN3RJ-75758", "planned", 5)
+            # Simulate writeback failing for 300+ seconds → alert should be written
+            import time as _time
+            _first_fail = _time.time() - 310  # 310 seconds ago
+            _check_writeback_alert(task_id, "XN3RJ-75758", "planned",
+                                   first_failure_time=_first_fail)
 
             conn = sqlite3.connect(str(db_path))
             conn.row_factory = sqlite3.Row
@@ -479,7 +482,8 @@ class TestSchedulerLoopWritebackRetry:
             assert len(alert_comments) == 1, "alert comment should be written once"
 
             # Second call should NOT write another alert
-            _check_writeback_alert(task_id, "XN3RJ-75758", "planned", 6)
+            _check_writeback_alert(task_id, "XN3RJ-75758", "planned",
+                                   first_failure_time=_first_fail)
             alert_comments2 = conn.execute(
                 "SELECT body FROM task_comments WHERE task_id = ? AND body LIKE '%回写告警%'",
                 (task_id,)
