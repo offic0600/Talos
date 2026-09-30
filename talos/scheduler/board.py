@@ -45,10 +45,53 @@ def board_has_tasks(prefix: str) -> bool:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT COUNT(*) as cnt FROM tasks WHERE idempotency_key LIKE ? || '%'",
+            "SELECT COUNT(*) as cnt FROM tasks WHERE idempotency_key LIKE ? || '%' AND status != 'archived'",
             (prefix,)
         ).fetchone()
         return row["cnt"] > 0
+    finally:
+        conn.close()
+
+
+def board_has_real_tasks(platform_id: str) -> bool:
+    """Check if the board has non-placeholder tasks (#1+) for a requirement.
+
+    A placeholder has idempotency_key ending in '#0'.
+    """
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM tasks "
+            "WHERE idempotency_key LIKE ? || '#%' "
+            "AND idempotency_key NOT LIKE '%#0' "
+            "AND status != 'archived'",
+            (platform_id,)
+        ).fetchone()
+        return row["cnt"] > 0
+    finally:
+        conn.close()
+
+
+def get_placeholder_task(platform_id: str) -> Optional[dict]:
+    """Get the active (non-archived) placeholder task #0 for a requirement."""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT id, title, body, status, idempotency_key, created_at, created_by "
+            "FROM tasks WHERE idempotency_key = ? AND status != 'archived'",
+            (f"{platform_id}#0",)
+        ).fetchone()
+        if row:
+            return {
+                "id": row["id"],
+                "title": row["title"],
+                "body": row["body"] or "",
+                "status": row["status"],
+                "idempotency_key": row["idempotency_key"],
+                "created_at": row["created_at"],
+                "created_by": row["created_by"],
+            }
+        return None
     finally:
         conn.close()
 

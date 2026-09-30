@@ -309,10 +309,13 @@ class TestSchedulerLoopIdempotency:
 
 
 class TestSchedulerLoopReplan:
-    """Test: requirement updated after placeholder → archive and re-plan."""
+    """Test: requirement updated after placeholder → archive and re-plan (§3.3)."""
 
     def test_updated_requirement_archives_placeholder_and_replans(self, tmp_path):
-        """When requirement.updatedAt is newer than placeholder, archive and re-plan."""
+        """When requirement.updatedAt is newer than placeholder, archive and re-plan.
+
+        §3.3 恢复路径: placeholder #0 archived, #1 task created, model called once.
+        """
         db_path = _setup_test_db(tmp_path)
         fake_client = FakeFlowClient()
 
@@ -326,7 +329,7 @@ class TestSchedulerLoopReplan:
             "created_at, workspace_kind, priority, consecutive_failures) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("t-old-1", "[需人工] 需求D", "---talos---\nplatform_id: XN3RJ-75757\n---",
-             "blocked", "", "XN3RJ-75757#0", "talos-scheduler",
+             "blocked", None, "XN3RJ-75757#0", "talos-scheduler",
              old_time, "scratch", 0, 0)
         )
         conn.commit()
@@ -342,11 +345,16 @@ class TestSchedulerLoopReplan:
              "depends_on": [], "priority": None, "max_retries": 2},
         ])
 
+        call_count = [0]
+        def counting_model(env, retry_error=None):
+            call_count[0] += 1
+            return decision
+
         patches = [
             patch("talos.scheduler.constants.KANBAN_DB", db_path),
             patch("talos.scheduler.board.KANBAN_DB", db_path),
             patch("talos.scheduler.flow.SchedulerFlowClient", lambda: fake_client),
-            patch("talos.scheduler.loop.call_model", lambda env, retry_error=None: decision),
+            patch("talos.scheduler.loop.call_model", counting_model),
             patch("talos.scheduler.loop.get_roster", lambda: [
                 {"name": "talos-code-demo", "description": "code", "requires": ["repo"],
                  "deliverables": ["git_branch"], "verification_source": "none", "credentials": []},
@@ -356,25 +364,31 @@ class TestSchedulerLoopReplan:
             p.start()
         try:
             from talos.scheduler.loop import tick
-            # The tick should detect existing placeholder, but since board_has_tasks
-            # returns True, it won't call model. We need to test the replan logic.
-            # The current implementation skips on board_has_tasks.
-            # This test verifies that I17 prevents re-planning even with updated requirement.
-            # TODO: the replan-on-update logic needs to be implemented in loop.py.
-            # For now, this test documents the expected behavior.
+
             tick(fake_client)
 
-            # With current implementation, I17 blocks re-planning.
-            # The placeholder should still exist.
+            # Model was called exactly once (for re-planning)
+            assert call_count[0] == 1, f"model should be called once, got {call_count[0]}"
+
             conn = sqlite3.connect(str(db_path))
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT id, status, idempotency_key FROM tasks WHERE idempotency_key LIKE 'XN3RJ-75757#%'"
-            ).fetchall()
-            # The placeholder should still be there (not archived) because
-            # current I17 logic doesn't check updatedAt
-            placeholder = [r for r in rows if r["idempotency_key"].endswith("#0")]
-            assert len(placeholder) == 1, "placeholder should still exist"
+
+            # Placeholder #0 should be archived
+            placeholder = conn.execute(
+                "SELECT id, status FROM tasks WHERE idempotency_key = 'XN3RJ-75757#0'"
+            ).fetchone()
+            assert placeholder is not None, "placeholder should still exist (archived)"
+            assert placeholder["status"] == "archived", \
+                f"placeholder should be archived, got {placeholder['status']}"
+
+            # New task #1 should be created
+            new_task = conn.execute(
+                "SELECT id, title, status, idempotency_key FROM tasks WHERE idempotency_key = 'XN3RJ-75757#1'"
+            ).fetchone()
+            assert new_task is not None, "new task #1 should be created"
+            assert new_task["title"] == "重新规划任务"
+            assert new_task["status"] in ("ready", "running", "todo")
+
             conn.close()
         finally:
             for p in patches:
@@ -385,16 +399,22 @@ class TestSchedulerLoopReplan:
 
 
 class TestSchedulerLoopWritebackRetry:
-    """Test: writeback failure leaves no marker, next tick retries."""
+    """Test: writeback failure leaves no marker, next tick retries; alert after threshold."""
 
     def test_writeback_failure_no_marker(self, tmp_path):
-        """When Flow writeback fails, no marker is recorded, next tick retries."""
+        """When Flow writeback fails, no marker is recorded. After 5 failures, alert written."""
         db_path = _setup_test_db(tmp_path)
 
         # Create a failing Flow client
         class FailingFlowClient(FakeFlowClient):
+            def __init__(self):
+                super().__init__()
+                self._fail = True
+
             def save_comment_sync(self, identifier, body):
-                raise RuntimeError("Flow MCP unavailable")
+                if self._fail:
+                    raise RuntimeError("Flow MCP unavailable")
+                super().save_comment_sync(identifier, body)
 
         fake_client = FailingFlowClient()
         fake_client.set_issues([_make_requirement("XN3RJ-75758", "需求E")])
@@ -424,7 +444,7 @@ class TestSchedulerLoopWritebackRetry:
             p.start()
         try:
             from talos.scheduler.loop import tick
-            from talos.scheduler.board import has_writeback_marker
+            from talos.scheduler.writeback import _check_writeback_alert
 
             # First tick: creates task, writeback fails
             tick(fake_client)
@@ -447,11 +467,30 @@ class TestSchedulerLoopWritebackRetry:
             assert len(writeback_comments) == 0, "no writeback marker should exist"
             conn.close()
 
-            # Now fix Flow client and tick again
-            fake_client.__class__ = FakeFlowClient
-            # But I17 will prevent re-calling model...
-            # The writeback retry should happen via _replay_writebacks
-            # For now, this test verifies the marker absence on failure.
+            # Simulate 5 consecutive failures → alert should be written
+            _check_writeback_alert(task_id, "XN3RJ-75758", "planned", 5)
+
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            alert_comments = conn.execute(
+                "SELECT body FROM task_comments WHERE task_id = ? AND body LIKE '%回写告警%'",
+                (task_id,)
+            ).fetchall()
+            assert len(alert_comments) == 1, "alert comment should be written once"
+
+            # Second call should NOT write another alert
+            _check_writeback_alert(task_id, "XN3RJ-75758", "planned", 6)
+            alert_comments2 = conn.execute(
+                "SELECT body FROM task_comments WHERE task_id = ? AND body LIKE '%回写告警%'",
+                (task_id,)
+            ).fetchall()
+            assert len(alert_comments2) == 1, "alert should not be written twice"
+            conn.close()
+
+            # Now fix Flow client and verify retry succeeds
+            fake_client._fail = False
+            # I17 prevents re-calling model, but writeback retry happens via _replay_writebacks
+            # For now, this test verifies the alert mechanism.
         finally:
             for p in patches:
                 p.stop()

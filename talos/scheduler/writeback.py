@@ -9,6 +9,7 @@ corresponding task. If the marker is absent, the next tick retries.
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Optional
 
 from talos.scheduler.constants import (
@@ -149,3 +150,50 @@ def _record_writeback(task_id: str, kind: str, key: str) -> None:
             conn.close()
     except Exception as e:
         log_event("error", msg=f"failed to record writeback marker: {e}")
+
+
+def _check_writeback_alert(
+    task_id: str,
+    platform_id: str,
+    wb_kind: str,
+    failure_count: int,
+    now_fn=time.time,
+) -> None:
+    """I19: if writeback has been failing for ~5 minutes, write one alert comment.
+
+    The alert is written once — a comment containing '[调度器] 回写告警' marks it done.
+    """
+    from hermes_cli.kanban_db import add_comment
+    from talos.scheduler.board import get_task_comments
+    import sqlite3
+    from talos.scheduler.constants import KANBAN_DB
+
+    # Only alert after 5 consecutive failures (roughly 5 min at 1 tick/sec,
+    # or ~10 ticks at 30s — we use the failure_count parameter)
+    if failure_count < 5:
+        return
+
+    # Check if alert already written
+    try:
+        comments = get_task_comments(task_id)
+        for c in comments:
+            if "[调度器] 回写告警" in c:
+                return  # Already alerted
+    except Exception:
+        pass
+
+    alert = (f"[调度器] 回写告警：{wb_kind} 回写已连续失败 {failure_count} 次，"
+             f"需求 {platform_id}。请检查 Flow MCP 可用性。")
+    try:
+        if KANBAN_DB is None:
+            raise RuntimeError("KANBAN_DB not configured")
+        conn = sqlite3.connect(str(KANBAN_DB))
+        conn.row_factory = sqlite3.Row
+        try:
+            add_comment(conn, task_id, SCHEDULER_AUTHOR, alert)
+        finally:
+            conn.close()
+        log_event("writeback_alert", platform_id=platform_id,
+                  writeback_kind=wb_kind, failure_count=failure_count)
+    except Exception as e:
+        log_event("error", msg=f"failed to write writeback alert: {e}")

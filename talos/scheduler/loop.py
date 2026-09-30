@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -29,8 +30,10 @@ from talos.scheduler.envelope import build_envelope, extract_bindings
 from talos.scheduler.flow import SchedulerFlowClient
 from talos.scheduler.board import (
     board_has_tasks,
+    board_has_real_tasks,
     get_blocked_tasks,
     get_existing_tasks,
+    get_placeholder_task,
     get_roster,
     get_triage_tasks,
     is_block_loop,
@@ -74,9 +77,27 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
             continue
         # I17: skip if board already has tasks or placeholder
         if board_has_tasks(f"{identifier}#"):
-            # Check for pending writebacks
-            _replay_writebacks(client, identifier)
-            continue
+            # §3.3 恢复路径: only placeholder #0 exists (no #1+) and
+            # Flow requirement updatedAt is newer than placeholder creation
+            if not board_has_real_tasks(identifier):
+                placeholder = get_placeholder_task(identifier)
+                if placeholder:
+                    req_updated = req.get("updatedAt", "")
+                    if _is_updated_after(req_updated, placeholder.get("created_at", 0)):
+                        # Archive placeholder, fall through to re-plan
+                        _archive_task(placeholder["id"])
+                        log_event("replan", platform_id=identifier,
+                                  reason="requirement updated after placeholder")
+                        # Fall through to plan_requirement below
+                    else:
+                        _replay_writebacks(client, identifier)
+                        continue
+                else:
+                    _replay_writebacks(client, identifier)
+                    continue
+            else:
+                _replay_writebacks(client, identifier)
+                continue
 
         result = plan_requirement(client, req, roster)
         if result == "plan":
@@ -374,6 +395,24 @@ def _parse_json_response(content: str) -> dict:
             lines = lines[:-1]
         content = "\n".join(lines)
     return json.loads(content)
+
+
+def _is_updated_after(updated_at_str: str, created_at_epoch: int) -> bool:
+    """Check if Flow requirement's updatedAt is newer than placeholder's created_at.
+
+    updated_at_str: ISO 8601 string from Flow (e.g. "2026-09-30T12:00:00Z")
+    created_at_epoch: Unix epoch int from kanban DB
+    """
+    if not updated_at_str or not created_at_epoch:
+        return False
+    try:
+        # Parse ISO 8601 — handle trailing Z and fractional seconds
+        ts = updated_at_str.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(ts)
+        updated_epoch = int(dt.timestamp())
+        return updated_epoch > created_at_epoch
+    except (ValueError, TypeError):
+        return False
 
 
 def _save_decision(platform_id: str, content: str) -> None:
