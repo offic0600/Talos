@@ -87,6 +87,17 @@ class SchedulerFlowClient(FlowClient):
         if result is None:
             raise RuntimeError("Flow returned None")
 
+        # v1.1 R4: check is_error before parsing — raise with original text
+        if hasattr(result, "is_error") and result.is_error:
+            err_text = ""
+            if hasattr(result, "content") and result.content:
+                for block in result.content:
+                    t = getattr(block, "text", None)
+                    if t and isinstance(t, str):
+                        err_text = t
+                        break
+            raise RuntimeError(f"Flow 返回错误: {err_text or '(no detail)'}")
+
         if hasattr(result, "content") and result.content:
             for block in result.content:
                 text = getattr(block, "text", None)
