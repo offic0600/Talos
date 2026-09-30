@@ -1,0 +1,141 @@
+"""Platform writeback (设计 §5).
+
+Writes comments and labels to Flow issues. State changes are gated by
+TALOS_FLOW_STATE_WRITE (default false, §8 Flow status bug).
+
+Writeback tracking (I20): success is recorded as a kanban comment on the
+corresponding task. If the marker is absent, the next tick retries.
+"""
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Optional
+
+from talos.scheduler.constants import (
+    FLOW_STATE_WRITE,
+    SCHEDULER_AUTHOR,
+    log_event,
+)
+from talos.scheduler.flow import SchedulerFlowClient
+from talos.scheduler.board import has_writeback_marker
+
+
+# Label name for human intervention (§5)
+HUMAN_LABEL = "需人工介入"
+
+
+def writeback_planned(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    task_id: str,
+    tasks: list[dict],
+    reason: str,
+) -> bool:
+    """Write planned comment to Flow (§5).
+
+    Returns True on success, False on failure (will retry next tick).
+    """
+    if has_writeback_marker(task_id, "planned", platform_id):
+        return True  # Already done
+
+    titles = "; ".join(f"{t.get('title', '')} ({t.get('task_id', '')})" for t in tasks)
+    body = f"[Talos] 已规划 {len(tasks)} 个任务：{titles}；理由：{reason}"
+
+    try:
+        client.save_comment_sync(platform_id, body)
+        _record_writeback(task_id, "planned", platform_id)
+        if FLOW_STATE_WRITE:
+            _try_state_write(client, platform_id, "进行中")
+        log_event("writeback_ok", writeback_kind="planned", platform_id=platform_id)
+        return True
+    except Exception as e:
+        log_event("writeback_failed", writeback_kind="planned", platform_id=platform_id, error=str(e))
+        return False
+
+
+def writeback_needs_human(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    task_id: str,
+    summary: str,
+    needed: str,
+) -> bool:
+    """Write needs_human comment + label to Flow (§5)."""
+    if has_writeback_marker(task_id, "needs_human", platform_id):
+        return True
+
+    body = f"[Talos] 需人工介入：{summary}；需要：{needed}"
+
+    try:
+        client.save_comment_sync(platform_id, body)
+        # Try to add label
+        try:
+            client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+        except RuntimeError:
+            # Label might not exist — try creating it first
+            try:
+                client.create_issue_label_sync(HUMAN_LABEL)
+                client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+            except RuntimeError as le:
+                log_event("warn", msg=f"label creation failed: {le}")
+        _record_writeback(task_id, "needs_human", platform_id)
+        log_event("writeback_ok", writeback_kind="needs_human", platform_id=platform_id)
+        return True
+    except Exception as e:
+        log_event("writeback_failed", writeback_kind="needs_human", platform_id=platform_id, error=str(e))
+        return False
+
+
+def writeback_delivered(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    task_id: str,
+    artifacts: list[dict],
+) -> bool:
+    """Write delivered comment to Flow (§5)."""
+    if has_writeback_marker(task_id, "delivered", platform_id):
+        return True
+
+    parts = []
+    for art in artifacts:
+        if art.get("kind") == "git_branch":
+            repo = art.get("repo", "")
+            branch = art.get("branch", "")
+            parts.append(f"分支: {repo}/-/tree/{branch}")
+        elif art.get("kind") == "platform_attachment":
+            parts.append(f"附件: {art.get('title', art.get('filename', ''))}")
+    body = f"[Talos] 已交付：{'; '.join(parts) if parts else '无制品'}"
+
+    try:
+        client.save_comment_sync(platform_id, body)
+        # Try to remove human label
+        try:
+            client.save_issue_labels_sync(platform_id, [])
+        except RuntimeError:
+            pass  # Best effort
+        _record_writeback(task_id, "delivered", platform_id)
+        if FLOW_STATE_WRITE:
+            _try_state_write(client, platform_id, "待验收")
+        log_event("writeback_ok", writeback_kind="delivered", platform_id=platform_id)
+        return True
+    except Exception as e:
+        log_event("writeback_failed", writeback_kind="delivered", platform_id=platform_id, error=str(e))
+        return False
+
+
+def _try_state_write(client: SchedulerFlowClient, platform_id: str, state: str) -> None:
+    """Attempt to write state to Flow (gated by TALOS_FLOW_STATE_WRITE)."""
+    try:
+        client._call_tool_sync("save_issue", {"issue": platform_id, "state": state})
+    except RuntimeError:
+        log_event("warn", msg=f"Flow state write failed for {platform_id} (known bug §8)")
+
+
+def _record_writeback(task_id: str, kind: str, key: str) -> None:
+    """Record writeback marker as a kanban comment (I20)."""
+    from hermes_cli.kanban_db import add_task_comment
+    marker = f"[调度器] 已回写 {kind} {key}"
+    try:
+        add_task_comment(task_id, marker, author=SCHEDULER_AUTHOR)
+    except Exception as e:
+        log_event("error", msg=f"failed to record writeback marker: {e}")

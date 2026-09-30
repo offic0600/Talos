@@ -1,0 +1,290 @@
+"""Board queries — read-only access to the kanban DB (I2′).
+
+The scheduler only reads from the board; it writes via create_task (公开 API).
+This module provides:
+  - board_has_tasks(prefix): check if tasks exist for a requirement (I17)
+  - get_roster(): build skill roster from SKILL.md frontmatter (§4)
+  - get_existing_tasks(platform_id): tasks with matching idempotency_key prefix
+  - get_triage_tasks(): tasks in triage status
+  - get_blocked_tasks(): scheduler-created blocked tasks
+  - requirements_all_done(platform_id): check if all tasks for a requirement are done
+  - get_task_comments(task_id): read comments for writeback tracking (I20)
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+
+from talos.scheduler.constants import (
+    HOME,
+    KANBAN_DB,
+    SCHEDULER_AUTHOR,
+    log_event,
+)
+
+
+def _connect() -> sqlite3.Connection:
+    """Connect to the kanban DB (read-only)."""
+    if KANBAN_DB is None:
+        raise RuntimeError("KANBAN_DB not configured")
+    conn = sqlite3.connect(str(KANBAN_DB))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def board_has_tasks(prefix: str) -> bool:
+    """Check if the board has any task with idempotency_key starting with prefix.
+
+    Used for I17: if tasks or placeholder exist, don't call model again.
+    prefix is typically "<platform_id>#" e.g. "XN3RJ-75756#".
+    """
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM tasks WHERE idempotency_key LIKE ? || '%'",
+            (prefix,)
+        ).fetchone()
+        return row["cnt"] > 0
+    finally:
+        conn.close()
+
+
+def get_roster() -> list[dict]:
+    """Build the skill roster from ~/.hermes/skills/*/SKILL.md frontmatter.
+
+    Same source as executor self-check (5). Each entry has:
+    name, description, requires, deliverables, verification_source, credentials.
+    """
+    skills_dir = HOME / "skills"
+    if not skills_dir.exists():
+        return []
+
+    roster: list[dict] = []
+    for skill_dir in sorted(skills_dir.iterdir()):
+        if not skill_dir.is_dir():
+            continue
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.exists():
+            continue
+        try:
+            entry = _parse_skill_md(skill_md)
+            if entry:
+                roster.append(entry)
+        except Exception as e:
+            log_event("warn", msg=f"roster: failed to parse {skill_dir.name}: {e}")
+
+    return roster
+
+
+def _parse_skill_md(path: Path) -> Optional[dict]:
+    """Parse SKILL.md frontmatter into a roster entry."""
+    text = path.read_text(encoding="utf-8")
+    # Extract YAML frontmatter
+    if not text.startswith("---"):
+        return None
+    end = text.find("\n---", 3)
+    if end < 0:
+        return None
+    frontmatter_text = text[3:end].strip()
+    fm = yaml.safe_load(frontmatter_text)
+    if not isinstance(fm, dict):
+        return None
+
+    name = fm.get("name", path.parent.name)
+    description = fm.get("description", "")
+
+    # Parse requires — list of binding names
+    requires_raw = fm.get("requires", [])
+    if isinstance(requires_raw, list):
+        requires = [str(r) for r in requires_raw]
+    elif isinstance(requires_raw, str):
+        requires = [requires_raw]
+    else:
+        requires = []
+
+    # Parse deliverables — list of dicts with kind
+    deliverables_raw = fm.get("deliverables", [])
+    deliverables = []
+    if isinstance(deliverables_raw, list):
+        for d in deliverables_raw:
+            if isinstance(d, dict) and "kind" in d:
+                deliverables.append(d["kind"])
+            elif isinstance(d, str):
+                deliverables.append(d)
+
+    # Parse completion_contract for verification_source
+    cc = fm.get("completion_contract", {})
+    verification = cc.get("verification", {}) if isinstance(cc, dict) else {}
+    verification_source = verification.get("source", "none") if isinstance(verification, dict) else "none"
+
+    # Parse credentials
+    creds_raw = fm.get("credentials", [])
+    if isinstance(creds_raw, list):
+        credentials = [c.get("kind", "") if isinstance(c, dict) else str(c) for c in creds_raw]
+    else:
+        credentials = []
+
+    # Parse resources for max_runtime_seconds
+    resources = fm.get("resources", {}) if isinstance(fm.get("resources"), dict) else {}
+    max_runtime = resources.get("max_runtime_seconds")
+
+    return {
+        "name": name,
+        "description": description,
+        "requires": requires,
+        "deliverables": deliverables,
+        "verification_source": verification_source,
+        "credentials": credentials,
+        "max_runtime_seconds": max_runtime,
+    }
+
+
+def get_existing_tasks(platform_id: str) -> list[dict]:
+    """Get all tasks with idempotency_key prefix matching platform_id (§4).
+
+    Used for existing_tasks in the envelope (judging duplicates).
+    """
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, title, status, skills, idempotency_key, assignee "
+            "FROM tasks WHERE idempotency_key LIKE ? || '%'",
+            (platform_id,)
+        ).fetchall()
+        result = []
+        for row in rows:
+            result.append({
+                "task_id": row["id"],
+                "platform_id": platform_id,
+                "title": row["title"],
+                "status": row["status"],
+                "skill": row["skills"] if row["skills"] else "",
+            })
+        return result
+    finally:
+        conn.close()
+
+
+def get_triage_tasks() -> list[dict]:
+    """Get all tasks in triage status (§3.1 — proposed subtasks / block loops)."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, title, body, status, idempotency_key, parents "
+            "FROM tasks WHERE status = 'triage'"
+        ).fetchall()
+        result = []
+        for row in rows:
+            result.append({
+                "id": row["id"],
+                "title": row["title"],
+                "body": row["body"] or "",
+                "status": row["status"],
+                "idempotency_key": row["idempotency_key"] or "",
+                "parents": row["parents"] or "",
+            })
+        return result
+    finally:
+        conn.close()
+
+
+def get_blocked_tasks() -> list[dict]:
+    """Get scheduler-created blocked tasks (§3.1 — writeback handling)."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, title, body, status, idempotency_key "
+            "FROM tasks WHERE status = 'blocked' AND created_by = ?",
+            (SCHEDULER_AUTHOR,)
+        ).fetchall()
+        result = []
+        for row in rows:
+            result.append({
+                "id": row["id"],
+                "title": row["title"],
+                "body": row["body"] or "",
+                "status": row["status"],
+                "idempotency_key": row["idempotency_key"] or "",
+            })
+        return result
+    finally:
+        conn.close()
+
+
+def requirements_all_done(platform_id: str) -> bool:
+    """Check if all tasks for a requirement are done (§3.1 writeback delivered)."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT status FROM tasks WHERE idempotency_key LIKE ? || '%' "
+            "AND idempotency_key NOT LIKE '%#0'",
+            (platform_id,)
+        ).fetchall()
+        if not rows:
+            return False
+        return all(row["status"] == "done" for row in rows)
+    finally:
+        conn.close()
+
+
+def get_task_comments(task_id: str) -> list[str]:
+    """Read comments on a task (for writeback tracking, I20)."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT body FROM task_comments WHERE task_id = ? ORDER BY created_at",
+            (task_id,)
+        ).fetchall()
+        return [row["body"] for row in rows]
+    except sqlite3.OperationalError:
+        # task_comments table may not exist in test DB
+        return []
+    finally:
+        conn.close()
+
+
+def has_writeback_marker(task_id: str, kind: str, key: str) -> bool:
+    """Check if a writeback has already been recorded (I20).
+
+    Looks for comment: [调度器] 已回写 <kind> <key>
+    """
+    comments = get_task_comments(task_id)
+    marker = f"[调度器] 已回写 {kind} {key}"
+    return any(marker in c for c in comments)
+
+
+def is_block_loop(task: dict) -> bool:
+    """Check if a triage task is a block loop (§3.6).
+
+    A block loop is detected when a task enters triage due to repeated
+    blocking (second time same reason → kernel moves to triage).
+    """
+    # Check if body or idempotency_key indicates block loop
+    body = task.get("body", "")
+    # If the task was previously blocked and has block_loop_detected events
+    # For now, check if it has block_loop in its history
+    # This is a heuristic — the kernel sets block_loop_detected as an event
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT event_type FROM task_events WHERE task_id = ? AND event_type = 'block_loop_detected'",
+            (task["id"],)
+        ).fetchall()
+        return len(rows) > 0
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
+def is_proposal(task: dict) -> bool:
+    """Check if a triage task is an instance-proposed subtask (§3.7).
+
+    Proposal tasks have proposal_of in their binding block.
+    """
+    body = task.get("body", "")
+    return "proposal_of:" in body

@@ -1,0 +1,586 @@
+"""Scheduler main loop (设计 §3).
+
+tick() → list_issues → plan_requirement → handle_blocked → handle_proposal → writeback
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from talos.scheduler.constants import (
+    DECISIONS_DIR,
+    FLOW_MCP_URL,
+    FLOW_TEAM,
+    MODEL,
+    MODEL_BASE_URL,
+    MODEL_KEY_ENV,
+    MODEL_TIMEOUT,
+    PROMPT_PATH,
+    SCHEDULER_AUTHOR,
+    SCHEDULER_LOG,
+    SCHEDULER_MODEL,
+    SCHEDULER_TICK,
+    log_event,
+)
+from talos.scheduler.envelope import build_envelope, extract_bindings
+from talos.scheduler.flow import SchedulerFlowClient
+from talos.scheduler.board import (
+    board_has_tasks,
+    get_blocked_tasks,
+    get_existing_tasks,
+    get_roster,
+    get_triage_tasks,
+    is_block_loop,
+    is_proposal,
+    requirements_all_done,
+)
+from talos.scheduler.validate import validate, ValidationError
+from talos.scheduler.writeback import (
+    writeback_delivered,
+    writeback_needs_human,
+    writeback_planned,
+)
+
+
+def tick(client: Optional[SchedulerFlowClient] = None) -> None:
+    """One scheduler tick (设计 §3.1)."""
+    t0 = time.time()
+
+    if client is None:
+        client = SchedulerFlowClient()
+
+    planned = 0
+    human = 0
+    writebacks_pending = 0
+
+    # 1. Scan Flow for new requirements
+    try:
+        reqs = client.list_issues_by_state_sync(FLOW_TEAM) if hasattr(client, "list_issues_by_state_sync") else []
+        if not hasattr(client, "list_issues_by_state_sync"):
+            import asyncio
+            reqs = asyncio.run(client.list_issues_by_state(FLOW_TEAM))
+    except Exception as e:
+        log_event("error", msg=f"list_issues failed: {e}")
+        reqs = []
+
+    roster = get_roster()
+
+    for req in reqs:
+        identifier = req.get("identifier", "")
+        if not identifier:
+            continue
+        # I17: skip if board already has tasks or placeholder
+        if board_has_tasks(f"{identifier}#"):
+            # Check for pending writebacks
+            _replay_writebacks(client, identifier)
+            continue
+
+        result = plan_requirement(client, req, roster)
+        if result == "plan":
+            planned += 1
+        elif result == "human":
+            human += 1
+
+    # 2. Process triage tasks
+    for task in get_triage_tasks():
+        if is_block_loop(task):
+            handle_blocked(client, task, roster)
+        elif is_proposal(task):
+            handle_proposal(client, task, roster)
+
+    # 3. Process blocked tasks (scheduler-created)
+    for task in get_blocked_tasks():
+        handle_blocked(client, task, roster)
+
+    # 4. Writeback delivered
+    # Check all requirements that might be all-done
+    # (simplified: scan existing tasks for done patterns)
+    _check_delivered(client)
+
+    elapsed_ms = (time.time() - t0) * 1000
+    log_event(
+        "tick",
+        duration_ms=elapsed_ms,
+        planned=planned,
+        human=human,
+        writebacks_pending=writebacks_pending,
+    )
+
+    # E7-style: warn if tick > 60s
+    if elapsed_ms > 60000:
+        log_event("warn", msg=f"tick took {elapsed_ms:.0f}ms (>60000)")
+
+
+def plan_requirement(
+    client: SchedulerFlowClient,
+    requirement: dict,
+    roster: list[dict],
+) -> str:
+    """Plan one requirement (设计 §3.2). Returns 'plan' | 'human'."""
+    identifier = requirement.get("identifier", "")
+    bindings = extract_bindings(requirement, FLOW_TEAM)
+    existing = get_existing_tasks(identifier)
+
+    env = build_envelope(
+        event="new_requirement",
+        requirement=requirement,
+        bindings=bindings,
+        roster=roster,
+        existing_tasks=existing,
+    )
+
+    # Call model
+    decision = call_model(env)
+
+    # Validate
+    try:
+        validate(decision, env)
+    except ValidationError as e:
+        log_event("rejected", platform_id=identifier, rule=e.rule, detail=e.detail)
+        # Retry once with failure feedback
+        env_retry = dict(env)
+        env_retry["_validation_error"] = str(e)
+        decision = call_model(env, retry_error=str(e))
+        try:
+            validate(decision, env)
+        except ValidationError as e2:
+            log_event("rejected", platform_id=identifier, rule=e2.rule, detail=e2.detail, retry=True)
+            _create_placeholder(client, identifier, requirement,
+                                category="调度器输出无效",
+                                summary=f"调度器两次输出均未通过校验：{e2.rule}",
+                                needed="请人工拆解此需求")
+            return "human"
+
+    # Execute decision
+    if decision.get("decision") == "plan":
+        tasks = _create_tasks(client, identifier, requirement, decision, bindings)
+        writeback_planned(client, identifier, tasks[0]["task_id"] if tasks else "",
+                          tasks, decision.get("reason", ""))
+        log_event("planned", platform_id=identifier, task_count=len(tasks))
+        return "plan"
+    elif decision.get("decision") == "human":
+        hi = decision.get("human_intervention", {})
+        _create_placeholder(client, identifier, requirement,
+                            category=hi.get("category", ""),
+                            summary=hi.get("summary", ""),
+                            needed=hi.get("needed_from_human", ""))
+        # Find the placeholder task_id for writeback
+        from talos.scheduler.board import get_existing_tasks
+        existing = get_existing_tasks(identifier)
+        placeholder_id = next((t["task_id"] for t in existing if "#0" in t.get("idempotency_key", "")), "")
+        writeback_needs_human(client, identifier, placeholder_id,
+                              hi.get("summary", ""), hi.get("needed_from_human", ""))
+        log_event("placeholder", platform_id=identifier, category=hi.get("category", ""))
+        return "human"
+    else:
+        # discard only for proposed_subtask, shouldn't happen here
+        return "human"
+
+
+def call_model(envelope: dict, retry_error: Optional[str] = None) -> dict:
+    """Call the LLM with the envelope (设计 §3.4). Returns parsed JSON."""
+    import urllib.request
+    import urllib.error
+
+    model = SCHEDULER_MODEL or MODEL
+    base_url = MODEL_BASE_URL
+    api_key = os.environ.get(MODEL_KEY_ENV, "")
+
+    if not model or not base_url:
+        log_event("error", msg="model config missing")
+        return {"schema": 1, "event": envelope.get("event"), "platform_id": envelope["requirement"]["platform_id"],
+                "decision": "human", "reason": "模型配置缺失",
+                "tasks": [],
+                "human_intervention": {"category": "no_component",
+                                       "summary": "调度器模型未配置", "needed_from_human": "配置模型"}}
+
+    prompt = PROMPT_PATH.read_text(encoding="utf-8") if PROMPT_PATH.exists() else ""
+
+    messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": json.dumps(envelope, ensure_ascii=False)},
+    ]
+    if retry_error:
+        messages.append({"role": "assistant", "content": "{invalid}"})
+        messages.append({"role": "user", "content": f"上次输出校验失败：{retry_error}。请修正后重新输出。"})
+
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.3,
+        "max_tokens": 4096,
+    }).encode()
+
+    url = f"{base_url}/chat/completions"
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if api_key:
+        req.add_header("Authorization", f"Bearer {api_key}")
+
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=MODEL_TIMEOUT) as resp:
+            result = json.loads(resp.read())
+        elapsed_ms = (time.time() - t0) * 1000
+        usage = result.get("usage", {})
+        content = result["choices"][0]["message"]["content"]
+
+        # Save decision audit trail (§9)
+        _save_decision(envelope["requirement"]["platform_id"], content)
+
+        # Parse JSON from content (strip markdown fence if present)
+        decision = _parse_json_response(content)
+
+        log_event("model_call", duration_ms=elapsed_ms,
+                  prompt_tokens=usage.get("prompt_tokens", 0),
+                  completion_tokens=usage.get("completion_tokens", 0),
+                  retry=bool(retry_error))
+        return decision
+    except urllib.error.URLError as e:
+        log_event("error", msg=f"model call failed: {e}")
+        return {"schema": 1, "event": envelope.get("event"),
+                "platform_id": envelope["requirement"]["platform_id"],
+                "decision": "human", "reason": f"模型调用失败: {e}",
+                "tasks": [],
+                "human_intervention": {"category": "no_component",
+                                       "summary": "调度器无法调用模型", "needed_from_human": "检查模型配置"}}
+    except (json.JSONDecodeError, KeyError, IndexError) as e:
+        log_event("error", msg=f"model response parse failed: {e}")
+        return {"schema": 1, "event": envelope.get("event"),
+                "platform_id": envelope["requirement"]["platform_id"],
+                "decision": "human", "reason": f"模型输出解析失败: {e}",
+                "tasks": [],
+                "human_intervention": {"category": "no_component",
+                                       "summary": "调度器模型输出无法解析", "needed_from_human": "检查模型输出格式"}}
+
+
+def handle_blocked(
+    client: SchedulerFlowClient,
+    task: dict,
+    roster: list[dict],
+) -> None:
+    """Handle a blocked task — translate problems to business language (§3.6)."""
+    task_id = task["id"]
+    # Extract platform_id from binding block
+    body = task.get("body", "")
+    platform_id = _extract_platform_id_from_body(body)
+
+    if not platform_id:
+        log_event("warn", msg=f"blocked task {task_id} has no platform_id in body")
+        return
+
+    # Build blocked envelope
+    env = build_envelope(
+        event="blocked_task",
+        requirement={"identifier": platform_id, "title": task.get("title", ""), "description": ""},
+        bindings={"tenant": FLOW_TEAM, "platform_id": platform_id},
+        roster=roster,
+        existing_tasks=[],
+        blocked={
+            "task_id": task_id,
+            "title": task.get("title", ""),
+            "skill": "",
+            "runs": 0,
+            "reason_kind": "contract_unmet",
+            "problems": _extract_problems_from_body(body),
+            "comments": [],
+        },
+    )
+
+    decision = call_model(env)
+    # blocked_task always → human (V2)
+    if decision.get("decision") != "human":
+        # Force human
+        decision["decision"] = "human"
+        decision["tasks"] = []
+        decision["human_intervention"] = {
+            "category": "blocked",
+            "summary": "任务被阻塞，需要人工介入",
+            "needed_from_human": "查看任务详情",
+        }
+
+    hi = decision.get("human_intervention", {})
+    writeback_needs_human(client, platform_id, task_id,
+                          hi.get("summary", ""), hi.get("needed_from_human", ""))
+
+
+def handle_proposal(
+    client: SchedulerFlowClient,
+    task: dict,
+    roster: list[dict],
+) -> None:
+    """Handle an instance-proposed subtask (§3.7)."""
+    task_id = task["id"]
+    body = task.get("body", "")
+    platform_id = _extract_platform_id_from_body(body)
+    proposal_of = _extract_field_from_body(body, "proposal_of")
+
+    if not platform_id:
+        log_event("warn", msg=f"proposal task {task_id} has no platform_id")
+        return
+
+    env = build_envelope(
+        event="proposed_subtask",
+        requirement={"identifier": platform_id, "title": task.get("title", ""), "description": body},
+        bindings={"tenant": FLOW_TEAM, "platform_id": platform_id},
+        roster=roster,
+        existing_tasks=get_existing_tasks(platform_id),
+        proposal={
+            "from_task_id": proposal_of or task_id,
+            "title": task.get("title", ""),
+            "body": body,
+            "suggested_skills": [],
+        },
+    )
+
+    decision = call_model(env)
+    try:
+        validate(decision, env)
+    except ValidationError as e:
+        log_event("rejected", platform_id=platform_id, rule=e.rule, detail=e.detail)
+        # Archive proposal, write needs_human
+        _archive_task(task_id)
+        writeback_needs_human(client, platform_id, task_id,
+                              f"提案处理失败：{e.rule}", "查看提案详情")
+        return
+
+    d = decision.get("decision")
+    if d == "plan":
+        # Create formal task, archive proposal
+        _create_tasks(client, platform_id, {"identifier": platform_id}, decision,
+                      {"tenant": FLOW_TEAM, "platform_id": platform_id})
+        _archive_task(task_id)
+        log_event("planned", platform_id=platform_id, source="proposal")
+    elif d == "discard":
+        _archive_task(task_id)
+        _comment_task(task_id, f"[调度器] 提案已归档：{decision.get('reason', '')}")
+    elif d == "human":
+        _archive_task(task_id)
+        hi = decision.get("human_intervention", {})
+        writeback_needs_human(client, platform_id, task_id,
+                              hi.get("summary", ""), hi.get("needed_from_human", ""))
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────
+
+def _parse_json_response(content: str) -> dict:
+    """Parse JSON from LLM response, stripping markdown fence if present."""
+    content = content.strip()
+    if content.startswith("```"):
+        # Strip ```json or ``` fence
+        lines = content.split("\n")
+        if lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        content = "\n".join(lines)
+    return json.loads(content)
+
+
+def _save_decision(platform_id: str, content: str) -> None:
+    """Save decision audit trail (§9)."""
+    DECISIONS_DIR.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    path = DECISIONS_DIR / f"{platform_id}-{ts}.json"
+    path.write_text(content, encoding="utf-8")
+
+
+def _create_tasks(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    requirement: dict,
+    decision: dict,
+    bindings: dict,
+) -> list[dict]:
+    """Create tasks on the board (设计 §3.5). Returns list of created task dicts."""
+    from hermes_cli.kanban_db import create_task
+
+    tasks_out = []
+    decision_tasks = decision.get("tasks", [])
+
+    # Topological sort by depends_on
+    sorted_tasks = _topo_sort(decision_tasks)
+
+    key_to_task_id: dict[str, str] = {}
+
+    for n, task in enumerate(sorted_tasks, 1):
+        # Build binding block
+        binding_lines = ["---talos---"]
+        binding_lines.append(f"platform_id: {platform_id}")
+        if "platform_url" in bindings:
+            binding_lines.append(f"platform_url: {bindings['platform_url']}")
+        if "repo" in bindings:
+            binding_lines.append(f"repo: {bindings['repo']}")
+        binding_lines.append(f"tenant: {bindings.get('tenant', FLOW_TEAM)}")
+        # proposal_of if applicable
+        binding_lines.append("---")
+
+        binding_block = "\n".join(binding_lines)
+        body = f"{binding_block}\n\n{task.get('body', '')}"
+
+        # Map depends_on keys to task IDs
+        parents = [key_to_task_id[k] for k in task.get("depends_on", []) if k in key_to_task_id]
+
+        idempotency_key = f"{platform_id}#{n}"
+
+        task_id = create_task(
+            title=task.get("title", ""),
+            body=body,
+            assignee="default",
+            skills=[task.get("skill", "")],
+            max_retries=task.get("max_retries", 2),
+            priority=task.get("priority"),
+            tenant=bindings.get("tenant", FLOW_TEAM),
+            parents=parents,
+            idempotency_key=idempotency_key,
+            created_by=SCHEDULER_AUTHOR,
+        )
+
+        key = task.get("key", f"t{n}")
+        key_to_task_id[key] = task_id
+
+        tasks_out.append({
+            "task_id": task_id,
+            "title": task.get("title", ""),
+            "key": key,
+        })
+
+    return tasks_out
+
+
+def _create_placeholder(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    requirement: dict,
+    category: str,
+    summary: str,
+    needed: str,
+) -> None:
+    """Create a human intervention placeholder task (§3.3)."""
+    from hermes_cli.kanban_db import create_task
+
+    binding_block = f"""---talos---
+platform_id: {platform_id}
+tenant: {FLOW_TEAM}
+---"""
+
+    body = f"{binding_block}\n\n## 需人工介入\n\n**类别**: {category}\n\n**原因**: {summary}\n\n**需要**: {needed}"
+
+    create_task(
+        title=f"[需人工] {requirement.get('title', platform_id)}",
+        body=body,
+        assignee="",
+        skills=[],
+        max_retries=0,
+        idempotency_key=f"{platform_id}#0",
+        initial_status="blocked",
+        created_by=SCHEDULER_AUTHOR,
+    )
+
+
+def _topo_sort(tasks: list[dict]) -> list[dict]:
+    """Topological sort tasks by depends_on."""
+    task_map = {t.get("key", f"t{i}"): t for i, t in enumerate(tasks)}
+    visited: set[str] = set()
+    result: list[dict] = []
+
+    def visit(key: str):
+        if key in visited:
+            return
+        visited.add(key)
+        task = task_map.get(key)
+        if task:
+            for dep in task.get("depends_on", []):
+                visit(dep)
+            result.append(task)
+
+    for i, task in enumerate(tasks):
+        visit(task.get("key", f"t{i}"))
+
+    return result
+
+
+def _extract_platform_id_from_body(body: str) -> str:
+    """Extract platform_id from a binding block in task body."""
+    return _extract_field_from_body(body, "platform_id")
+
+
+def _extract_field_from_body(body: str, field: str) -> str:
+    """Extract a field from a ---talos--- binding block."""
+    if "---talos---" not in body:
+        return ""
+    start = body.find("---talos---") + len("---talos---")
+    end = body.find("---", start)
+    if end < 0:
+        end = len(body)
+    block = body[start:end]
+    for line in block.strip().split("\n"):
+        line = line.strip()
+        if line.startswith(f"{field}:"):
+            return line[len(f"{field}:"):].strip()
+    return ""
+
+
+def _extract_problems_from_body(body: str) -> list[str]:
+    """Extract problem descriptions from a blocked task body."""
+    # Simple extraction: look for lines starting with - under problems section
+    problems = []
+    for line in body.split("\n"):
+        line = line.strip()
+        if line.startswith("- ") and not line.startswith("- -"):
+            problems.append(line[2:])
+    return problems
+
+
+def _archive_task(task_id: str) -> None:
+    """Archive a task (for proposal handling)."""
+    from hermes_cli.kanban_db import archive_task
+    try:
+        archive_task(task_id)
+    except Exception as e:
+        log_event("error", msg=f"failed to archive task {task_id}: {e}")
+
+
+def _comment_task(task_id: str, body: str) -> None:
+    """Add a comment to a task."""
+    from hermes_cli.kanban_db import add_task_comment
+    try:
+        add_task_comment(task_id, body, author=SCHEDULER_AUTHOR)
+    except Exception as e:
+        log_event("error", msg=f"failed to comment task {task_id}: {e}")
+
+
+def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
+    """Replay pending writebacks for a requirement (I19)."""
+    # Simplified: check if any tasks need writeback
+    # Full implementation would scan comments for markers
+    pass
+
+
+def _check_delivered(client: SchedulerFlowClient) -> None:
+    """Check if any requirements are all-done and need delivered writeback."""
+    # Query all unique platform_ids from idempotency_key patterns
+    from talos.scheduler.board import _connect
+    try:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT DISTINCT substr(idempotency_key, 1, instr(idempotency_key, '#') - 1) as pid "
+            "FROM tasks WHERE idempotency_key LIKE '%#%' AND idempotency_key NOT LIKE '%#0' "
+            "AND created_by = ?",
+            (SCHEDULER_AUTHOR,)
+        ).fetchall()
+        conn.close()
+
+        for row in rows:
+            pid = row["pid"]
+            if pid and requirements_all_done(pid):
+                # Get the first task for writeback marker
+                from talos.scheduler.board import get_existing_tasks
+                tasks = get_existing_tasks(pid)
+                if tasks:
+                    writeback_delivered(client, pid, tasks[0]["task_id"], [])
+    except Exception as e:
+        log_event("error", msg=f"_check_delivered failed: {e}")
