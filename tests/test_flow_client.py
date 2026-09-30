@@ -37,9 +37,10 @@ class TestFlowClientInit:
 
 
 def _make_issues_result(issues):
-    """Build a fake MCP call_tool result with issues JSON."""
+    """Build a fake MCP call_tool result with items JSON (real Flow format)."""
     fake_result = MagicMock()
-    fake_result.content = [MagicMock(text=json.dumps({"issues": issues}))]
+    fake_result.content = [MagicMock(text=json.dumps({"items": issues, "nextCursor": None}))]
+    fake_result.structuredContent = None
     return fake_result
 
 
@@ -87,16 +88,15 @@ class TestListIssueAttachments:
 
         assert attachments == []
 
-    def test_returns_empty_list_when_issue_not_found(self):
-        """Returns empty list when issue doesn't exist."""
+    def test_raises_when_issue_not_found(self):
+        """Raises RuntimeError when issue doesn't exist (defect, not 'no attachments')."""
         client = FlowClient(server_url="https://example.com/mcp")
 
         fake_result = _make_issues_result([])
 
         with patch.object(client, "_call_tool", new=AsyncMock(return_value=fake_result)):
-            attachments = asyncio.run(client.list_issue_attachments("XN3RJ-99999"))
-
-        assert attachments == []
+            with pytest.raises(RuntimeError, match="Flow 未找到需求 XN3RJ-99999"):
+                asyncio.run(client.list_issue_attachments("XN3RJ-99999"))
 
 
 class TestExcludeUriList:

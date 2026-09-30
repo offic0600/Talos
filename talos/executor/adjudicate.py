@@ -391,8 +391,12 @@ def check_deliverables(
                 defects.append(f"Flow 附件验证不可达: {e}")
                 continue
 
-            # Match by file name (text/uri-list already excluded by FlowClient)
-            matched = any(att.get("title") == file_name for att in attachments)
+            # E4: Match by file name — check both title and filename fields
+            # (Flow attachment structure uses title; some uploads may have filename)
+            matched = any(
+                att.get("title") == file_name or att.get("filename") == file_name
+                for att in attachments
+            )
             if not matched:
                 problems.append(f"Flow 附件未找到: {file_name}")
 

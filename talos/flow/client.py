@@ -91,21 +91,30 @@ class FlowClient:
 
         Flow MCP doesn't have a dedicated list_attachments tool — attachments
         are returned as part of list_issues results. This method calls
-        list_issues with the identifier and extracts the attachments array.
+        list_issues with the identifier and extracts the attachments array
+        from the issue whose identifier matches exactly.
 
         Returns the raw attachment list from Flow. Does NOT filter —
         use ``list_issue_attachments_excluding_uri_list`` for filtered results.
 
         Raises:
-            RuntimeError: on connection failure or MCP error.
+            RuntimeError: on connection failure, MCP error, or if the
+            requested identifier is not found in the results (defect path,
+            not "attachments missing").
         """
-        # Flow's list_issues takes a 'query' parameter; we search by identifier
-        result = await self._call_tool("list_issues", {"query": identifier, "limit": 1})
+        result = await self._call_tool("list_issues", {"query": identifier, "limit": 5})
         issues = self._parse_issues_result(result)
         if not issues:
-            return []
-        issue = issues[0]
-        return issue.get("attachments", []) or []
+            raise RuntimeError(f"Flow 未找到需求 {identifier}")
+        # Find the exact identifier match (list_issues may do fuzzy query)
+        for issue in issues:
+            if issue.get("identifier") == identifier:
+                return issue.get("attachments", []) or []
+        # No exact match — fuzzy hit returned a different issue
+        found_ids = [i.get("identifier", "?") for i in issues]
+        raise RuntimeError(
+            f"Flow 未找到需求 {identifier}（模糊查询返回: {found_ids}）"
+        )
 
     async def list_issue_attachments_excluding_uri_list(self, identifier: str) -> list[dict]:
         """List attachments, excluding text/uri-list (external links).
@@ -121,57 +130,89 @@ class FlowClient:
 
     @staticmethod
     def _parse_issues_result(result: Any) -> list[dict]:
-        """Parse MCP call_tool result into a list of issue dicts."""
-        if result is None:
-            return []
+        """Parse MCP call_tool result into a list of issue dicts.
 
+        Raises RuntimeError on unexpected structure — never returns [].
+        Only Flow returning an empty list counts as "no issues".
+        """
+        if result is None:
+            raise RuntimeError("Flow 返回 None，无法解析 issues")
+
+        # Try content blocks (standard MCP result format)
         if hasattr(result, "content") and result.content:
             for block in result.content:
                 text = getattr(block, "text", None) or (block if isinstance(block, str) else None)
                 if text:
                     try:
                         data = json.loads(text)
-                        if isinstance(data, dict) and "issues" in data:
-                            return data["issues"]
-                        if isinstance(data, list):
-                            return data
                     except (json.JSONDecodeError, TypeError):
                         continue
+                    if isinstance(data, dict):
+                        # Real Flow format: {"items": [...], "nextCursor": ...}
+                        if "items" in data and isinstance(data["items"], list):
+                            return data["items"]
+                        # Legacy format: {"issues": [...]}
+                        if "issues" in data and isinstance(data["issues"], list):
+                            return data["issues"]
+                    if isinstance(data, list):
+                        return data
+                    # Parsed JSON but unexpected structure
+                    raise RuntimeError(
+                        f"Flow 返回结构无法解析: 顶层键={list(data.keys()) if isinstance(data, dict) else type(data).__name__}"
+                    )
 
+        # Try structuredContent (some MCP servers)
         if hasattr(result, "structuredContent") and result.structuredContent:
             data = result.structuredContent
-            if isinstance(data, dict) and "issues" in data:
-                return data["issues"]
+            if isinstance(data, dict):
+                if "items" in data and isinstance(data["items"], list):
+                    return data["items"]
+                if "issues" in data and isinstance(data["issues"], list):
+                    return data["issues"]
+            raise RuntimeError(
+                f"Flow structuredContent 无法解析: 键={list(data.keys()) if isinstance(data, dict) else type(data).__name__}"
+            )
 
-        return []
+        raise RuntimeError("Flow 返回无 content 且无 structuredContent，无法解析")
 
     @staticmethod
     def _parse_attachments_result(result: Any) -> list[dict]:
         """Parse MCP call_tool result into a list of attachment dicts.
 
-        MCP results come as content blocks with text fields containing JSON.
+        Raises RuntimeError on unexpected structure — never returns [].
+        Only Flow returning an empty list counts as "no attachments".
         """
         if result is None:
-            return []
+            raise RuntimeError("Flow 返回 None，无法解析 attachments")
 
-        # Try to extract JSON from content blocks
         if hasattr(result, "content") and result.content:
             for block in result.content:
                 text = getattr(block, "text", None) or (block if isinstance(block, str) else None)
                 if text:
                     try:
                         data = json.loads(text)
-                        if isinstance(data, dict) and "attachments" in data:
-                            return data["attachments"]
-                        if isinstance(data, list):
-                            return data
                     except (json.JSONDecodeError, TypeError):
                         continue
+                    if isinstance(data, dict):
+                        if "attachments" in data and isinstance(data["attachments"], list):
+                            return data["attachments"]
+                        if "items" in data and isinstance(data["items"], list):
+                            return data["items"]
+                    if isinstance(data, list):
+                        return data
+                    raise RuntimeError(
+                        f"Flow attachments 返回结构无法解析: 顶层键={list(data.keys()) if isinstance(data, dict) else type(data).__name__}"
+                    )
 
-        # Some MCP servers return structuredContent
         if hasattr(result, "structuredContent") and result.structuredContent:
             data = result.structuredContent
-            if isinstance(data, dict) and "attachments" in data:
-                return data["attachments"]
+            if isinstance(data, dict):
+                if "attachments" in data and isinstance(data["attachments"], list):
+                    return data["attachments"]
+                if "items" in data and isinstance(data["items"], list):
+                    return data["items"]
+            raise RuntimeError(
+                f"Flow attachments structuredContent 无法解析: 键={list(data.keys()) if isinstance(data, dict) else type(data).__name__}"
+            )
 
-        return []
+        raise RuntimeError("Flow attachments 返回无 content 且无 structuredContent，无法解析")
