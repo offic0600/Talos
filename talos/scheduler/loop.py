@@ -286,41 +286,66 @@ def call_model(envelope: dict, retry_error: Optional[str] = None) -> dict:
         _save_decision(envelope["requirement"]["platform_id"], content)
 
         # Parse JSON from content (strip markdown fence if present)
-        decision = _parse_json_response(content)
+        try:
+            decision = _parse_json_response(content)
+        except (json.JSONDecodeError, KeyError, IndexError) as e:
+            elapsed_ms = (time.time() - t0) * 1000
+            log_event("model_call", duration_ms=elapsed_ms,
+                      prompt_tokens=usage.get("prompt_tokens", 0),
+                      completion_tokens=usage.get("completion_tokens", 0),
+                      retry=bool(retry_error), outcome="parse_error")
+            log_event("error", msg=f"model response parse failed: {e}")
+            return {"schema": 1, "event": envelope.get("event"),
+                    "platform_id": envelope["requirement"]["platform_id"],
+                    "decision": "human", "reason": f"模型输出解析失败: {e}",
+                    "tasks": [],
+                    "human_intervention": {"category": "no_component",
+                                           "summary": "调度器模型输出无法解析", "needed_from_human": "检查模型输出格式"}}
 
         log_event("model_call", duration_ms=elapsed_ms,
                   prompt_tokens=usage.get("prompt_tokens", 0),
                   completion_tokens=usage.get("completion_tokens", 0),
-                  retry=bool(retry_error))
+                  retry=bool(retry_error),
+                  outcome="ok")
         return decision
     except ssl.SSLError as e:
+        log_event("model_call", duration_ms=(time.time() - t0) * 1000,
+                  retry=bool(retry_error), outcome="unavailable",
+                  error_category="tls")
         log_event("error", msg=f"model call TLS failed: {e}")
         return {"_model_unavailable": True, "error_category": "tls"}
     except TimeoutError as e:
+        log_event("model_call", duration_ms=(time.time() - t0) * 1000,
+                  retry=bool(retry_error), outcome="unavailable",
+                  error_category="timeout")
         log_event("error", msg=f"model call timeout: {e}")
         return {"_model_unavailable": True, "error_category": "timeout"}
     except urllib.error.HTTPError as e:
         code = e.code
         if code == 429:
+            log_event("model_call", duration_ms=(time.time() - t0) * 1000,
+                      retry=bool(retry_error), outcome="unavailable",
+                      error_category="http_429")
             log_event("error", msg=f"model call HTTP 429: {e}")
             return {"_model_unavailable": True, "error_category": "http_429"}
         if 500 <= code < 600:
+            log_event("model_call", duration_ms=(time.time() - t0) * 1000,
+                      retry=bool(retry_error), outcome="unavailable",
+                      error_category="http_5xx")
             log_event("error", msg=f"model call HTTP {code}: {e}")
             return {"_model_unavailable": True, "error_category": "http_5xx"}
         # Other HTTP errors (4xx except 429) — treat as connection error
+        log_event("model_call", duration_ms=(time.time() - t0) * 1000,
+                  retry=bool(retry_error), outcome="unavailable",
+                  error_category="connection_error")
         log_event("error", msg=f"model call HTTP {code}: {e}")
         return {"_model_unavailable": True, "error_category": "connection_error"}
     except (ConnectionError, OSError) as e:
+        log_event("model_call", duration_ms=(time.time() - t0) * 1000,
+                  retry=bool(retry_error), outcome="unavailable",
+                  error_category="connection_error")
         log_event("error", msg=f"model call connection failed: {e}")
         return {"_model_unavailable": True, "error_category": "connection_error"}
-    except (json.JSONDecodeError, KeyError, IndexError) as e:
-        log_event("error", msg=f"model response parse failed: {e}")
-        return {"schema": 1, "event": envelope.get("event"),
-                "platform_id": envelope["requirement"]["platform_id"],
-                "decision": "human", "reason": f"模型输出解析失败: {e}",
-                "tasks": [],
-                "human_intervention": {"category": "no_component",
-                                       "summary": "调度器模型输出无法解析", "needed_from_human": "检查模型输出格式"}}
 
 
 # ── R1: Model failure tracking (§3.4 v1.1) ────────────────────────────────
