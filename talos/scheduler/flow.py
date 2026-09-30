@@ -45,7 +45,7 @@ class SchedulerFlowClient(FlowClient):
         Raises RuntimeError on any failure.
         """
         result = await self._call_tool("save_issue", {
-            "issueId": identifier,
+            "id": identifier,
             "labels": labels,
         })
         if result is None:

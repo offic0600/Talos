@@ -126,7 +126,7 @@ def writeback_delivered(
 def _try_state_write(client: SchedulerFlowClient, platform_id: str, state: str) -> None:
     """Attempt to write state to Flow (gated by TALOS_FLOW_STATE_WRITE)."""
     try:
-        client._call_tool_sync("save_issue", {"issueId": platform_id, "state": state})
+        client._call_tool_sync("save_issue", {"id": platform_id, "state": state})
     except RuntimeError:
         log_event("warn", msg=f"Flow state write failed for {platform_id} (known bug §8)")
 
