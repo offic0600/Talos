@@ -26,13 +26,45 @@ class SchedulerFlowClient(FlowClient):
     Read methods (list_issue_attachments etc.) are inherited from FlowClient.
     """
 
+    def __init__(self, server_url: Optional[str] = None):
+        super().__init__(server_url)
+        # v1.1 R3: process-local cache for identifier → internal id mapping
+        self._id_cache: dict[str, str] = {}
+
+    async def _resolve_internal_id(self, identifier: str) -> str:
+        """Resolve a Flow identifier (XN3RJ-75758) to internal id (issue_75758).
+
+        Uses process-local cache. On cache miss, calls get_issue.
+        If the identifier already looks like an internal id (starts with 'issue_'),
+        returns it as-is.
+        """
+        # Already an internal id
+        if identifier.startswith("issue_"):
+            return identifier
+
+        # Check cache
+        if identifier in self._id_cache:
+            return self._id_cache[identifier]
+
+        # Cache miss: call get_issue
+        result = await self._call_tool("get_issue", {"id": identifier})
+        data = self._parse_result(result)
+        internal_id = data.get("id", "")
+        if not internal_id:
+            raise RuntimeError(f"Flow get_issue returned no id for {identifier}")
+
+        self._id_cache[identifier] = internal_id
+        return internal_id
+
     async def save_comment(self, identifier: str, body: str) -> dict:
         """Write a comment on a Flow issue (§5 writeback).
 
+        Uses internal id (issue_XXXXX) resolved from identifier (XN3RJ-XXXXX).
         Raises RuntimeError on any failure — never silently swallows errors.
         """
+        internal_id = await self._resolve_internal_id(identifier)
         result = await self._call_tool("save_comment", {
-            "issueId": identifier,
+            "issueId": internal_id,
             "body": body,
         })
         if result is None:
@@ -42,10 +74,12 @@ class SchedulerFlowClient(FlowClient):
     async def save_issue_labels(self, identifier: str, labels: list[str]) -> dict:
         """Set labels on a Flow issue (§5 needs_human label).
 
+        Uses internal id (issue_XXXXX) resolved from identifier (XN3RJ-XXXXX).
         Raises RuntimeError on any failure.
         """
+        internal_id = await self._resolve_internal_id(identifier)
         result = await self._call_tool("save_issue", {
-            "id": identifier,
+            "id": internal_id,
             "labels": labels,
         })
         if result is None:
@@ -74,7 +108,14 @@ class SchedulerFlowClient(FlowClient):
         if state_filter:
             args.update(state_filter)
         result = await self._call_tool("list_issues", args)
-        return self._parse_issues_result(result)
+        issues = self._parse_issues_result(result)
+        # v1.1 R3: populate id cache from list results
+        for issue in issues:
+            identifier = issue.get("identifier", "")
+            internal_id = issue.get("id", "")
+            if identifier and internal_id:
+                self._id_cache[identifier] = internal_id
+        return issues
 
     @staticmethod
     def _parse_result(result: Any) -> dict:
@@ -88,7 +129,7 @@ class SchedulerFlowClient(FlowClient):
             raise RuntimeError("Flow returned None")
 
         # v1.1 R4: check is_error before parsing — raise with original text
-        if hasattr(result, "is_error") and result.is_error:
+        if getattr(result, "is_error", None) is True:
             err_text = ""
             if hasattr(result, "content") and result.content:
                 for block in result.content:
