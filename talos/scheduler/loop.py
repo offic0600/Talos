@@ -99,22 +99,32 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
                 _replay_writebacks(client, identifier)
                 continue
 
-        result = plan_requirement(client, req, roster)
-        if result == "plan":
-            planned += 1
-        elif result == "human":
-            human += 1
+        # R7: single requirement error doesn't break the whole tick
+        try:
+            result = plan_requirement(client, req, roster)
+            if result == "plan":
+                planned += 1
+            elif result == "human":
+                human += 1
+        except Exception as e:
+            log_event("error", msg=f"plan_requirement failed for {identifier}: {e}")
 
     # 2. Process triage tasks
     for task in get_triage_tasks():
-        if is_block_loop(task):
-            handle_blocked(client, task, roster)
-        elif is_proposal(task):
-            handle_proposal(client, task, roster)
+        try:
+            if is_block_loop(task):
+                handle_blocked(client, task, roster)
+            elif is_proposal(task):
+                handle_proposal(client, task, roster)
+        except Exception as e:
+            log_event("error", msg=f"triage task {task.get('id', '?')} failed: {e}")
 
     # 3. Process blocked tasks (scheduler-created)
     for task in get_blocked_tasks():
-        handle_blocked(client, task, roster)
+        try:
+            handle_blocked(client, task, roster)
+        except Exception as e:
+            log_event("error", msg=f"blocked task {task.get('id', '?')} failed: {e}")
 
     # 4. Writeback delivered
     # Check all requirements that might be all-done
@@ -156,6 +166,16 @@ def plan_requirement(
     # Call model
     decision = call_model(env)
 
+    # R1: model unavailable → skip, don't create placeholder or write Flow
+    if decision.get("_model_unavailable"):
+        log_event("model_unavailable", platform_id=identifier,
+                  error_category=decision.get("error_category", "unknown"))
+        _register_model_failure(decision.get("error_category", "unknown"))
+        return ""
+
+    # Model responded → clear failure timer
+    _clear_model_failure()
+
     # Validate
     try:
         validate(decision, env)
@@ -165,6 +185,16 @@ def plan_requirement(
         env_retry = dict(env)
         env_retry["_validation_error"] = str(e)
         decision = call_model(env, retry_error=str(e))
+
+        # R1: check model unavailable on retry
+        if decision.get("_model_unavailable"):
+            log_event("model_unavailable", platform_id=identifier,
+                      error_category=decision.get("error_category", "unknown"))
+            _register_model_failure(decision.get("error_category", "unknown"))
+            return ""
+
+        _clear_model_failure()
+
         try:
             validate(decision, env)
         except ValidationError as e2:
@@ -173,6 +203,7 @@ def plan_requirement(
                                 category="调度器输出无效",
                                 summary=f"调度器两次输出均未通过校验：{e2.rule}",
                                 needed="请人工拆解此需求")
+            log_event("placeholder", platform_id=identifier, category="调度器输出无效")
             return "human"
 
     # Execute decision
@@ -198,9 +229,15 @@ def plan_requirement(
 
 
 def call_model(envelope: dict, retry_error: Optional[str] = None) -> dict:
-    """Call the LLM with the envelope (设计 §3.4). Returns parsed JSON."""
+    """Call the LLM with the envelope (设计 §3.4). Returns parsed JSON.
+
+    R1 (v1.1): On connection errors, TLS failures, timeouts, HTTP 5xx, or
+    HTTP 429, returns {"_model_unavailable": True, "error_category": ...}
+    instead of a human decision. The caller skips the requirement.
+    """
     import urllib.request
     import urllib.error
+    import ssl
 
     model = SCHEDULER_MODEL or MODEL
     base_url = MODEL_BASE_URL
@@ -256,14 +293,26 @@ def call_model(envelope: dict, retry_error: Optional[str] = None) -> dict:
                   completion_tokens=usage.get("completion_tokens", 0),
                   retry=bool(retry_error))
         return decision
-    except urllib.error.URLError as e:
-        log_event("error", msg=f"model call failed: {e}")
-        return {"schema": 1, "event": envelope.get("event"),
-                "platform_id": envelope["requirement"]["platform_id"],
-                "decision": "human", "reason": f"模型调用失败: {e}",
-                "tasks": [],
-                "human_intervention": {"category": "no_component",
-                                       "summary": "调度器无法调用模型", "needed_from_human": "检查模型配置"}}
+    except ssl.SSLError as e:
+        log_event("error", msg=f"model call TLS failed: {e}")
+        return {"_model_unavailable": True, "error_category": "tls"}
+    except TimeoutError as e:
+        log_event("error", msg=f"model call timeout: {e}")
+        return {"_model_unavailable": True, "error_category": "timeout"}
+    except urllib.error.HTTPError as e:
+        code = e.code
+        if code == 429:
+            log_event("error", msg=f"model call HTTP 429: {e}")
+            return {"_model_unavailable": True, "error_category": "http_429"}
+        if 500 <= code < 600:
+            log_event("error", msg=f"model call HTTP {code}: {e}")
+            return {"_model_unavailable": True, "error_category": "http_5xx"}
+        # Other HTTP errors (4xx except 429) — treat as connection error
+        log_event("error", msg=f"model call HTTP {code}: {e}")
+        return {"_model_unavailable": True, "error_category": "connection_error"}
+    except (ConnectionError, OSError) as e:
+        log_event("error", msg=f"model call connection failed: {e}")
+        return {"_model_unavailable": True, "error_category": "connection_error"}
     except (json.JSONDecodeError, KeyError, IndexError) as e:
         log_event("error", msg=f"model response parse failed: {e}")
         return {"schema": 1, "event": envelope.get("event"),
@@ -272,6 +321,35 @@ def call_model(envelope: dict, retry_error: Optional[str] = None) -> dict:
                 "tasks": [],
                 "human_intervention": {"category": "no_component",
                                        "summary": "调度器模型输出无法解析", "needed_from_human": "检查模型输出格式"}}
+
+
+# ── R1: Model failure tracking (§3.4 v1.1) ────────────────────────────────
+
+_model_failure_start: Optional[float] = None
+_model_failure_warned: bool = False
+
+
+def _register_model_failure(error_category: str, now_fn=time.time) -> None:
+    """Record a model failure; warn once after 300s of continuous failure."""
+    global _model_failure_start, _model_failure_warned
+
+    now = now_fn()
+    if _model_failure_start is None:
+        _model_failure_start = now
+        _model_failure_warned = False
+
+    elapsed = now - _model_failure_start
+    if elapsed >= 300 and not _model_failure_warned:
+        log_event("warn", msg="model unavailable for 300s",
+                  error_category=error_category)
+        _model_failure_warned = True
+
+
+def _clear_model_failure() -> None:
+    """Clear model failure tracking after recovery."""
+    global _model_failure_start, _model_failure_warned
+    _model_failure_start = None
+    _model_failure_warned = False
 
 
 def handle_blocked(
@@ -308,6 +386,16 @@ def handle_blocked(
     )
 
     decision = call_model(env)
+
+    # R1: model unavailable → skip
+    if decision.get("_model_unavailable"):
+        log_event("model_unavailable", platform_id=platform_id,
+                  error_category=decision.get("error_category", "unknown"))
+        _register_model_failure(decision.get("error_category", "unknown"))
+        return
+
+    _clear_model_failure()
+
     # blocked_task always → human (V2)
     if decision.get("decision") != "human":
         # Force human
@@ -354,6 +442,16 @@ def handle_proposal(
     )
 
     decision = call_model(env)
+
+    # R1: model unavailable → skip
+    if decision.get("_model_unavailable"):
+        log_event("model_unavailable", platform_id=platform_id,
+                  error_category=decision.get("error_category", "unknown"))
+        _register_model_failure(decision.get("error_category", "unknown"))
+        return
+
+    _clear_model_failure()
+
     try:
         validate(decision, env)
     except ValidationError as e:
