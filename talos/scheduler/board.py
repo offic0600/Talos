@@ -174,7 +174,7 @@ def get_triage_tasks() -> list[dict]:
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT id, title, body, status, idempotency_key, parents "
+            "SELECT id, title, body, status, idempotency_key "
             "FROM tasks WHERE status = 'triage'"
         ).fetchall()
         result = []
@@ -185,7 +185,6 @@ def get_triage_tasks() -> list[dict]:
                 "body": row["body"] or "",
                 "status": row["status"],
                 "idempotency_key": row["idempotency_key"] or "",
-                "parents": row["parents"] or "",
             })
         return result
     finally:
@@ -271,7 +270,7 @@ def is_block_loop(task: dict) -> bool:
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT event_type FROM task_events WHERE task_id = ? AND event_type = 'block_loop_detected'",
+            "SELECT kind FROM task_events WHERE task_id = ? AND kind = 'block_loop_detected'",
             (task["id"],)
         ).fetchall()
         return len(rows) > 0

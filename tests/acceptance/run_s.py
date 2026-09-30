@@ -119,7 +119,7 @@ def _flow_get_comments(identifier: str) -> list[str]:
     import asyncio
 
     client = SchedulerFlowClient()
-    result = asyncio.run(client._call_tool("list_issue_comments", {"issue": identifier}))
+    result = asyncio.run(client._call_tool("list_comments", {"issueId": identifier}))
     try:
         data = client._parse_result(result)
         if isinstance(data, dict) and "items" in data:

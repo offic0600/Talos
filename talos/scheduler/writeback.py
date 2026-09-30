@@ -126,16 +126,26 @@ def writeback_delivered(
 def _try_state_write(client: SchedulerFlowClient, platform_id: str, state: str) -> None:
     """Attempt to write state to Flow (gated by TALOS_FLOW_STATE_WRITE)."""
     try:
-        client._call_tool_sync("save_issue", {"issue": platform_id, "state": state})
+        client._call_tool_sync("save_issue", {"issueId": platform_id, "state": state})
     except RuntimeError:
         log_event("warn", msg=f"Flow state write failed for {platform_id} (known bug §8)")
 
 
 def _record_writeback(task_id: str, kind: str, key: str) -> None:
     """Record writeback marker as a kanban comment (I20)."""
-    from hermes_cli.kanban_db import add_task_comment
+    from hermes_cli.kanban_db import add_comment
+    import sqlite3
+    from talos.scheduler.constants import KANBAN_DB
+
     marker = f"[调度器] 已回写 {kind} {key}"
     try:
-        add_task_comment(task_id, marker, author=SCHEDULER_AUTHOR)
+        if KANBAN_DB is None:
+            raise RuntimeError("KANBAN_DB not configured")
+        conn = sqlite3.connect(str(KANBAN_DB))
+        conn.row_factory = sqlite3.Row
+        try:
+            add_comment(conn, task_id, SCHEDULER_AUTHOR, marker)
+        finally:
+            conn.close()
     except Exception as e:
         log_event("error", msg=f"failed to record writeback marker: {e}")

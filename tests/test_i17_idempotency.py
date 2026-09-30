@@ -104,17 +104,23 @@ class TestI17Idempotency:
         with patch("talos.scheduler.board.KANBAN_DB", db):
             assert board_has_tasks("XN3RJ-75756#") is True
 
-    def test_idempotency_key_format(self):
+    def test_idempotency_key_format(self, tmp_path):
         """I17: idempotency_key follows <platform_id>#<sequence> format."""
         from talos.scheduler.loop import _create_tasks
         # Mock create_task to capture the idempotency_key
         captured_keys = []
 
-        def mock_create_task(**kwargs):
+        def mock_create_task(conn, **kwargs):
             captured_keys.append(kwargs.get("idempotency_key", ""))
             return f"task-{len(captured_keys)}"
 
-        with patch("hermes_cli.kanban_db.create_task", side_effect=mock_create_task):
+        # Create a temporary DB for _get_conn
+        db = tmp_path / "kanban.db"
+        conn = sqlite3.connect(str(db))
+        conn.close()
+
+        with patch("hermes_cli.kanban_db.create_task", side_effect=mock_create_task), \
+             patch("talos.scheduler.constants.KANBAN_DB", db):
             decision = {
                 "tasks": [
                     {"key": "t1", "title": "T1", "body": "## 目标\nx\n\n## 验收条件\n- y\n",

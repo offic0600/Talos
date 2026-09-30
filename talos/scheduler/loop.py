@@ -163,14 +163,10 @@ def plan_requirement(
         return "plan"
     elif decision.get("decision") == "human":
         hi = decision.get("human_intervention", {})
-        _create_placeholder(client, identifier, requirement,
+        placeholder_id = _create_placeholder(client, identifier, requirement,
                             category=hi.get("category", ""),
                             summary=hi.get("summary", ""),
                             needed=hi.get("needed_from_human", ""))
-        # Find the placeholder task_id for writeback
-        from talos.scheduler.board import get_existing_tasks
-        existing = get_existing_tasks(identifier)
-        placeholder_id = next((t["task_id"] for t in existing if "#0" in t.get("idempotency_key", "")), "")
         writeback_needs_human(client, identifier, placeholder_id,
                               hi.get("summary", ""), hi.get("needed_from_human", ""))
         log_event("placeholder", platform_id=identifier, category=hi.get("category", ""))
@@ -388,6 +384,17 @@ def _save_decision(platform_id: str, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def _get_conn():
+    """Get a kanban DB connection for kernel API calls."""
+    import sqlite3
+    from talos.scheduler.constants import KANBAN_DB
+    if KANBAN_DB is None:
+        raise RuntimeError("KANBAN_DB not configured")
+    conn = sqlite3.connect(str(KANBAN_DB))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def _create_tasks(
     client: SchedulerFlowClient,
     platform_id: str,
@@ -405,48 +412,52 @@ def _create_tasks(
     sorted_tasks = _topo_sort(decision_tasks)
 
     key_to_task_id: dict[str, str] = {}
+    conn = _get_conn()
+    try:
+        for n, task in enumerate(sorted_tasks, 1):
+            # Build binding block
+            binding_lines = ["---talos---"]
+            binding_lines.append(f"platform_id: {platform_id}")
+            if "platform_url" in bindings:
+                binding_lines.append(f"platform_url: {bindings['platform_url']}")
+            if "repo" in bindings:
+                binding_lines.append(f"repo: {bindings['repo']}")
+            binding_lines.append(f"tenant: {bindings.get('tenant', FLOW_TEAM)}")
+            # proposal_of if applicable
+            binding_lines.append("---")
 
-    for n, task in enumerate(sorted_tasks, 1):
-        # Build binding block
-        binding_lines = ["---talos---"]
-        binding_lines.append(f"platform_id: {platform_id}")
-        if "platform_url" in bindings:
-            binding_lines.append(f"platform_url: {bindings['platform_url']}")
-        if "repo" in bindings:
-            binding_lines.append(f"repo: {bindings['repo']}")
-        binding_lines.append(f"tenant: {bindings.get('tenant', FLOW_TEAM)}")
-        # proposal_of if applicable
-        binding_lines.append("---")
+            binding_block = "\n".join(binding_lines)
+            body = f"{binding_block}\n\n{task.get('body', '')}"
 
-        binding_block = "\n".join(binding_lines)
-        body = f"{binding_block}\n\n{task.get('body', '')}"
+            # Map depends_on keys to task IDs
+            parents = [key_to_task_id[k] for k in task.get("depends_on", []) if k in key_to_task_id]
 
-        # Map depends_on keys to task IDs
-        parents = [key_to_task_id[k] for k in task.get("depends_on", []) if k in key_to_task_id]
+            idempotency_key = f"{platform_id}#{n}"
 
-        idempotency_key = f"{platform_id}#{n}"
+            task_id = create_task(
+                conn,
+                title=task.get("title", ""),
+                body=body,
+                assignee="default",
+                skills=[task.get("skill", "")],
+                max_retries=task.get("max_retries", 2),
+                priority=task.get("priority"),
+                tenant=bindings.get("tenant", FLOW_TEAM),
+                parents=parents,
+                idempotency_key=idempotency_key,
+                created_by=SCHEDULER_AUTHOR,
+            )
 
-        task_id = create_task(
-            title=task.get("title", ""),
-            body=body,
-            assignee="default",
-            skills=[task.get("skill", "")],
-            max_retries=task.get("max_retries", 2),
-            priority=task.get("priority"),
-            tenant=bindings.get("tenant", FLOW_TEAM),
-            parents=parents,
-            idempotency_key=idempotency_key,
-            created_by=SCHEDULER_AUTHOR,
-        )
+            key = task.get("key", f"t{n}")
+            key_to_task_id[key] = task_id
 
-        key = task.get("key", f"t{n}")
-        key_to_task_id[key] = task_id
-
-        tasks_out.append({
-            "task_id": task_id,
-            "title": task.get("title", ""),
-            "key": key,
-        })
+            tasks_out.append({
+                "task_id": task_id,
+                "title": task.get("title", ""),
+                "key": key,
+            })
+    finally:
+        conn.close()
 
     return tasks_out
 
@@ -458,8 +469,8 @@ def _create_placeholder(
     category: str,
     summary: str,
     needed: str,
-) -> None:
-    """Create a human intervention placeholder task (§3.3)."""
+) -> str:
+    """Create a human intervention placeholder task (§3.3). Returns task_id."""
     from hermes_cli.kanban_db import create_task
 
     binding_block = f"""---talos---
@@ -469,16 +480,22 @@ tenant: {FLOW_TEAM}
 
     body = f"{binding_block}\n\n## 需人工介入\n\n**类别**: {category}\n\n**原因**: {summary}\n\n**需要**: {needed}"
 
-    create_task(
-        title=f"[需人工] {requirement.get('title', platform_id)}",
-        body=body,
-        assignee="",
-        skills=[],
-        max_retries=0,
-        idempotency_key=f"{platform_id}#0",
-        initial_status="blocked",
-        created_by=SCHEDULER_AUTHOR,
-    )
+    conn = _get_conn()
+    try:
+        task_id = create_task(
+            conn,
+            title=f"[需人工] {requirement.get('title', platform_id)}",
+            body=body,
+            assignee=None,
+            skills=[],
+            max_retries=0,
+            idempotency_key=f"{platform_id}#0",
+            initial_status="blocked",
+            created_by=SCHEDULER_AUTHOR,
+        )
+        return task_id
+    finally:
+        conn.close()
 
 
 def _topo_sort(tasks: list[dict]) -> list[dict]:
@@ -539,16 +556,24 @@ def _archive_task(task_id: str) -> None:
     """Archive a task (for proposal handling)."""
     from hermes_cli.kanban_db import archive_task
     try:
-        archive_task(task_id)
+        conn = _get_conn()
+        try:
+            archive_task(conn, task_id)
+        finally:
+            conn.close()
     except Exception as e:
         log_event("error", msg=f"failed to archive task {task_id}: {e}")
 
 
 def _comment_task(task_id: str, body: str) -> None:
     """Add a comment to a task."""
-    from hermes_cli.kanban_db import add_task_comment
+    from hermes_cli.kanban_db import add_comment
     try:
-        add_task_comment(task_id, body, author=SCHEDULER_AUTHOR)
+        conn = _get_conn()
+        try:
+            add_comment(conn, task_id, SCHEDULER_AUTHOR, body)
+        finally:
+            conn.close()
     except Exception as e:
         log_event("error", msg=f"failed to comment task {task_id}: {e}")
 

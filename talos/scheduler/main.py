@@ -98,6 +98,11 @@ def self_check() -> bool:
 
 def run() -> None:
     """Main scheduler loop."""
+    import argparse
+    parser = argparse.ArgumentParser(description="Talos scheduler")
+    parser.add_argument("--once", action="store_true", help="Run one tick then exit")
+    args = parser.parse_args()
+
     log_event("self_check", result="start")
 
     if not self_check():
@@ -110,6 +115,19 @@ def run() -> None:
 
     from talos.scheduler.loop import tick
     from talos.scheduler.flow import SchedulerFlowClient
+
+    if args.once:
+        print("[talos-scheduler] --once: running single tick")
+        client = SchedulerFlowClient()
+        try:
+            tick(client)
+        except Exception as e:
+            log_event("error", msg=f"tick crashed: {e}")
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
+        print("[talos-scheduler] --once: tick complete, exiting")
+        return
 
     client = SchedulerFlowClient()
 

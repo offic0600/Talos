@@ -31,8 +31,8 @@ class SchedulerFlowClient(FlowClient):
 
         Raises RuntimeError on any failure — never silently swallows errors.
         """
-        result = await self._call_tool("create_issue_comment", {
-            "issue": identifier,
+        result = await self._call_tool("save_comment", {
+            "issueId": identifier,
             "body": body,
         })
         if result is None:
@@ -45,7 +45,7 @@ class SchedulerFlowClient(FlowClient):
         Raises RuntimeError on any failure.
         """
         result = await self._call_tool("save_issue", {
-            "issue": identifier,
+            "issueId": identifier,
             "labels": labels,
         })
         if result is None:
