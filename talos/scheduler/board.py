@@ -240,7 +240,8 @@ def get_blocked_tasks() -> list[dict]:
     try:
         rows = conn.execute(
             "SELECT id, title, body, status, idempotency_key "
-            "FROM tasks WHERE status = 'blocked' AND created_by = ?",
+            "FROM tasks WHERE status = 'blocked' AND created_by = ? "
+            "AND idempotency_key NOT LIKE '%#0'",
             (SCHEDULER_AUTHOR,)
         ).fetchall()
         result = []
