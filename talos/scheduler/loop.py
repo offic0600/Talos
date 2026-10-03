@@ -362,10 +362,19 @@ def call_model(envelope: dict, retry_error: Optional[str] = None) -> dict:
                       completion_tokens=usage.get("completion_tokens", 0),
                       retry=bool(retry_error), outcome="parse_error")
             log_event("error", msg=f"model response parse failed: {e}")
+            # Build detailed retry message with line/column and offending line
+            if isinstance(e, json.JSONDecodeError) and e.doc:
+                lines = e.doc.split("\n")
+                line_text = lines[e.lineno - 1] if e.lineno and e.lineno <= len(lines) else "(line not available)"
+                retry_msg = (f"第 {e.lineno} 行第 {e.colno} 列解析失败，"
+                             f"该行原文是「{line_text}」，"
+                             f"字符串内可能有未转义的英文双引号，请改用「」后重新输出完整 JSON。")
+            else:
+                retry_msg = f"模型输出解析失败: {e}"
             return {"_parse_failed": True,
                     "schema": 1, "event": envelope.get("event"),
                     "platform_id": envelope["requirement"]["platform_id"],
-                    "decision": "human", "reason": f"模型输出解析失败: {e}",
+                    "decision": "human", "reason": retry_msg,
                     "tasks": [],
                     "human_intervention": {"category": "parse_error",
                                            "summary": "调度器模型输出无法解析", "needed_from_human": "检查模型输出格式"}}
