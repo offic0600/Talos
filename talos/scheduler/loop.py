@@ -27,7 +27,7 @@ from talos.scheduler.constants import (
     log_event,
 )
 from talos.scheduler.envelope import build_envelope, extract_bindings
-from talos.scheduler.flow import SchedulerFlowClient
+from talos.scheduler.flow import SchedulerFlowClient, run_async
 from talos.scheduler.board import (
     board_has_tasks,
     board_has_real_tasks,
@@ -145,6 +145,13 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
         log_event("warn", msg=f"tick took {elapsed_ms:.0f}ms (>60000)")
 
 
+# ── S7: Flow comment fallback (v1.2 §5) ──────────────────────────────────
+# Only used when model fails to produce a valid decision twice.
+# When model gives a valid decision, its summary is used verbatim.
+S7_FALLBACK_PLANNING = "[Talos] 需人工介入：系统未能自动拆解该需求，技术人员会跟进处理。"
+S7_FALLBACK_BLOCKED = "[Talos] 需人工介入：该任务自动执行未能完成，技术人员会在看板上处理。"
+
+
 def plan_requirement(
     client: SchedulerFlowClient,
     requirement: dict,
@@ -152,6 +159,12 @@ def plan_requirement(
 ) -> str:
     """Plan one requirement (设计 §3.2). Returns 'plan' | 'human'."""
     identifier = requirement.get("identifier", "")
+
+    # list_issues doesn't return 'url'; fetch full issue to get platform_url
+    if "url" not in requirement or not requirement.get("url"):
+        full_issue = run_async(client.get_issue_full(identifier))
+        requirement = {**requirement, **full_issue}
+
     bindings = extract_bindings(requirement, FLOW_TEAM)
     existing = get_existing_tasks(identifier)
 
@@ -172,6 +185,29 @@ def plan_requirement(
                   error_category=decision.get("error_category", "unknown"))
         _register_model_failure(decision.get("error_category", "unknown"))
         return ""
+
+    # S7 (v1.2 §5): parse failed → retry once; still failed → fallback
+    if decision.get("_parse_failed"):
+        log_event("rejected", platform_id=identifier, rule="parse_error",
+                  detail=decision.get("reason", ""))
+        decision = call_model(env, retry_error=decision.get("reason", "parse error"))
+        if decision.get("_model_unavailable"):
+            log_event("model_unavailable", platform_id=identifier,
+                      error_category=decision.get("error_category", "unknown"))
+            _register_model_failure(decision.get("error_category", "unknown"))
+            return ""
+        if decision.get("_parse_failed"):
+            # Two parse failures → fallback comment
+            _clear_model_failure()
+            log_event("placeholder", platform_id=identifier, category="parse_error", retry=True)
+            placeholder_id = _create_placeholder(client, identifier, requirement,
+                                category="parse_error",
+                                summary=S7_FALLBACK_PLANNING,
+                                needed="请人工拆解此需求")
+            writeback_needs_human(client, identifier, placeholder_id,
+                                  S7_FALLBACK_PLANNING, "")
+            log_event("writeback_ok", platform_id=identifier, fallback=True)
+            return "human"
 
     # Model responded → clear failure timer
     _clear_model_failure()
@@ -295,11 +331,12 @@ def call_model(envelope: dict, retry_error: Optional[str] = None) -> dict:
                       completion_tokens=usage.get("completion_tokens", 0),
                       retry=bool(retry_error), outcome="parse_error")
             log_event("error", msg=f"model response parse failed: {e}")
-            return {"schema": 1, "event": envelope.get("event"),
+            return {"_parse_failed": True,
+                    "schema": 1, "event": envelope.get("event"),
                     "platform_id": envelope["requirement"]["platform_id"],
                     "decision": "human", "reason": f"模型输出解析失败: {e}",
                     "tasks": [],
-                    "human_intervention": {"category": "no_component",
+                    "human_intervention": {"category": "parse_error",
                                            "summary": "调度器模型输出无法解析", "needed_from_human": "检查模型输出格式"}}
 
         log_event("model_call", duration_ms=elapsed_ms,
@@ -418,6 +455,24 @@ def handle_blocked(
                   error_category=decision.get("error_category", "unknown"))
         _register_model_failure(decision.get("error_category", "unknown"))
         return
+
+    # S7 (v1.2 §5): parse failed → retry once; still failed → fallback
+    if decision.get("_parse_failed"):
+        log_event("rejected", platform_id=platform_id, rule="parse_error",
+                  detail=decision.get("reason", ""))
+        decision = call_model(env, retry_error=decision.get("reason", "parse error"))
+        if decision.get("_model_unavailable"):
+            log_event("model_unavailable", platform_id=platform_id,
+                      error_category=decision.get("error_category", "unknown"))
+            _register_model_failure(decision.get("error_category", "unknown"))
+            return
+        if decision.get("_parse_failed"):
+            # Two parse failures → fallback comment
+            _clear_model_failure()
+            writeback_needs_human(client, platform_id, task_id,
+                                  S7_FALLBACK_BLOCKED, "")
+            log_event("writeback_ok", platform_id=platform_id, fallback=True)
+            return
 
     _clear_model_failure()
 
