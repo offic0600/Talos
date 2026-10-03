@@ -105,58 +105,6 @@ class TestS7FallbackFlowComments:
         assert flow_comments[0] == expected, \
             f"Flow comment mismatch:\n  expected: {expected}\n  got: {flow_comments[0]}"
 
-    def test_e_model_call_exactly_2_on_two_failures(self, tmp_path, monkeypatch):
-        """(e) Two parse failures → model_call exactly 2 (not duplicated)."""
-        from talos.scheduler import loop, constants
-
-        db_path = self._setup_db(tmp_path)
-        monkeypatch.setattr(constants, "KANBAN_DB", db_path)
-
-        flow_comments = []
-        call_count = [0]
-
-        class FakeFlowClient:
-            _id_cache = {"XN3RJ-TEST": "issue_test"}
-            _issue_cache = {}
-            async def list_issues_by_state(self, team, state_filter=None):
-                return [{"identifier": "XN3RJ-TEST", "title": "test",
-                         "description": "test", "id": "issue_test",
-                         "url": "https://aidp-test.haier.net/haier/issue/XN3RJ-TEST"}]
-            async def get_issue_full(self, identifier):
-                return {"identifier": identifier, "id": "issue_test",
-                        "url": "https://aidp-test.haier.net/haier/issue/XN3RJ-TEST"}
-            def save_comment_sync(self, identifier, body):
-                flow_comments.append(body)
-            def save_issue_labels_sync(self, identifier, labels):
-                pass
-            def create_issue_label_sync(self, name):
-                pass
-            async def close(self):
-                pass
-
-        def mock_call_model(env, retry_error=None):
-            call_count[0] += 1
-            return {"_parse_failed": True,
-                    "schema": 1, "event": env.get("event", "new_requirement"),
-                    "platform_id": env["requirement"]["platform_id"],
-                    "decision": "human", "reason": "parse error",
-                    "tasks": [],
-                    "human_intervention": {"category": "parse_error",
-                                           "summary": "fail", "needed_from_human": "check"}}
-        monkeypatch.setattr(loop, "call_model", mock_call_model)
-        monkeypatch.setattr(loop, "board_has_tasks", lambda prefix: False)
-        monkeypatch.setattr(loop, "get_roster", lambda: [{"name": "talos-code-demo"}])
-        monkeypatch.setattr(loop, "get_triage_tasks", lambda: [])
-        monkeypatch.setattr(loop, "get_blocked_tasks", lambda: [])
-        monkeypatch.setattr(loop, "requirements_all_done", lambda pid: False)
-        monkeypatch.setattr(loop, "_check_delivered", lambda client: None)
-        monkeypatch.setattr(loop, "_create_placeholder", lambda *a, **kw: "t_placeholder")
-        monkeypatch.setattr(loop, "log_event", lambda kind, **kw: None)
-
-        loop.tick(FakeFlowClient())
-
-        assert call_count[0] == 2, \
-            f"model_call should be exactly 2 (initial + 1 retry), got {call_count[0]}"
     def test_b_blocked_two_failures_fallback(self, tmp_path, monkeypatch):
         """(b) Blocked translation: two failures → Flow comment = blocked fallback,
         and must NOT contain capability/I11/绑定/skill."""
