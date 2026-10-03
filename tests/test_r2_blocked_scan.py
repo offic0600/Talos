@@ -45,11 +45,13 @@ class TestBlockedScanExcludesPlaceholder:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT, run_id INTEGER, kind TEXT, payload TEXT, created_at REAL
         )""")
-        # Insert a #0 placeholder in blocked status
+        # Insert a #0 placeholder in blocked status, with body containing platform_id
+        # (so handle_blocked doesn't return early on missing platform_id)
         conn.execute("""INSERT INTO tasks
-            (id, title, status, idempotency_key, created_by, skills, block_kind)
+            (id, title, status, idempotency_key, created_by, skills, block_kind, body)
             VALUES ('t_placeholder', 'test placeholder', 'blocked',
-                    'XN3RJ-99999#0', 'talos-scheduler', '[]', NULL)""")
+                    'XN3RJ-99999#0', 'talos-scheduler', '[]', NULL,
+                    '---talos---\nplatform_id: XN3RJ-99999\n---\n\ntest body')""")
         conn.commit()
         conn.close()
 
@@ -75,8 +77,9 @@ class TestBlockedScanExcludesPlaceholder:
             _id_cache = {}
             async def list_issues_by_state(self, team, state_filter=None):
                 return []  # No new requirements
-        # Mock call_model to track calls
+        # Mock call_model to track calls — if it's called, a model_call event is logged
         def mock_call_model(env, retry_error=None):
+            log_events.append({"kind": "model_call", "outcome": "ok", "retry": False})
             return {"schema": 1, "event": "new_requirement",
                     "platform_id": "XN3RJ-99999",
                     "decision": "human", "reason": "test",

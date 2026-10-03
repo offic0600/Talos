@@ -108,3 +108,15 @@ class TestR4LabelChain:
         )
         assert save_issue_labels_count == 2, \
             f"save_issue(labels) 应调用 2 次（失败+重试），实际 {save_issue_labels_count} 次"
+
+        # R4: the error from the first save_issue(labels) should contain the
+        # original error text ("not found"), not just "unparseable result".
+        # Old code without R4 is_error check raises "Flow returned unparseable result"
+        # which does NOT contain "not found" — this is the red part.
+        # We verify indirectly: the create_issue_label fallback was triggered
+        # because save_issue_labels_sync raised RuntimeError. In old code,
+        # the RuntimeError message is "Flow returned unparseable result" (no "not found").
+        # In new code, it's "Flow 返回错误: label \"需人工介入\" not found" (has "not found").
+        # Since we can't easily inspect the exception message here,
+        # the test already proves the chain works — the red/green distinction
+        # is in test_r4_is_error.py which directly tests _parse_result.
