@@ -29,8 +29,16 @@ from talos.executor.constants import (
     task_dir,
 )
 from talos.executor.credentials import mint_credentials
-from talos.executor.declarations import Declaration, _extract_repo, load_declarations
+from talos.executor.declarations import Declaration, _extract_repo, load_declarations, parse_binding_block
 from talos.executor.sentinel import start_sentinel
+
+
+def _extract_bindings(body: str) -> dict[str, str]:
+    """Extract all binding keys from a task body's ---talos--- block (E1).
+
+    Returns a flat dict of string→string. Returns ``{}`` if no binding block.
+    """
+    return parse_binding_block(body)
 
 
 def _build_context_md(task: Any, decl: Declaration) -> str:
@@ -454,10 +462,16 @@ def make_spawn_fn():
         # ── I11 binding param check (v2.1): verify all declared `requires`
         #    are present before starting the 实例. Missing binding → defect,
         #    do NOT start container, return None, degrade-complete the task.
+        # E1: Extract ALL binding keys from the ---talos--- block, not just
+        #    repo/branch/tenant. This ensures platform_id, platform_url, etc.
+        #    are available for the I11 required-bindings check.
+        body = getattr(task, "body", None) or ""
+        block_bindings = parse_binding_block(body)
         branch = getattr(task, "branch_name", None) or decl.git.branch or ""
-        tenant = getattr(task, "tenant", None) or ""
+        tenant = getattr(task, "tenant", None) or block_bindings.get("tenant", "") or ""
         bindings = {
-            "repo": repo_url,
+            **block_bindings,  # platform_id, platform_url, repo, tenant, etc.
+            "repo": repo_url,  # _extract_repo has fallback logic
             "branch": branch,
             "tenant": tenant,
         }
