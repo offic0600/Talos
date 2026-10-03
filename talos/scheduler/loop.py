@@ -45,6 +45,8 @@ from talos.scheduler.writeback import (
     writeback_delivered,
     writeback_needs_human,
     writeback_planned,
+    HUMAN_LABEL,
+    _record_writeback,
 )
 
 
@@ -197,16 +199,30 @@ def plan_requirement(
             _register_model_failure(decision.get("error_category", "unknown"))
             return ""
         if decision.get("_parse_failed"):
-            # Two parse failures → fallback comment
+            # Two parse failures → fallback comment (v1.2 §5)
+            # Write fallback directly to Flow — don't go through writeback_needs_human
+            # because that wraps the summary in "[Talos] 需人工介入：...；需要：..." format.
             _clear_model_failure()
             log_event("placeholder", platform_id=identifier, category="parse_error", retry=True)
             placeholder_id = _create_placeholder(client, identifier, requirement,
                                 category="parse_error",
-                                summary=S7_FALLBACK_PLANNING,
+                                summary="调度器两次输出均无法解析",
                                 needed="请人工拆解此需求")
-            writeback_needs_human(client, identifier, placeholder_id,
-                                  S7_FALLBACK_PLANNING, "")
-            log_event("writeback_ok", platform_id=identifier, fallback=True)
+            # Flow comment = fallback text verbatim (no wrapper)
+            try:
+                client.save_comment_sync(identifier, S7_FALLBACK_PLANNING)
+                try:
+                    client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
+                except RuntimeError:
+                    try:
+                        client.create_issue_label_sync(HUMAN_LABEL)
+                        client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
+                    except RuntimeError as le:
+                        log_event("warn", msg=f"label creation failed: {le}")
+                _record_writeback(placeholder_id, "needs_human", identifier)
+                log_event("writeback_ok", platform_id=identifier, fallback=True)
+            except Exception as e:
+                log_event("writeback_failed", platform_id=identifier, error=str(e))
             return "human"
 
     # Model responded → clear failure timer
@@ -235,11 +251,26 @@ def plan_requirement(
             validate(decision, env)
         except ValidationError as e2:
             log_event("rejected", platform_id=identifier, rule=e2.rule, detail=e2.detail, retry=True)
-            _create_placeholder(client, identifier, requirement,
+            placeholder_id = _create_placeholder(client, identifier, requirement,
                                 category="调度器输出无效",
                                 summary=f"调度器两次输出均未通过校验：{e2.rule}",
                                 needed="请人工拆解此需求")
             log_event("placeholder", platform_id=identifier, category="调度器输出无效")
+            # S7 (v1.2 §5): two validation failures → fallback comment
+            try:
+                client.save_comment_sync(identifier, S7_FALLBACK_PLANNING)
+                try:
+                    client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
+                except RuntimeError:
+                    try:
+                        client.create_issue_label_sync(HUMAN_LABEL)
+                        client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
+                    except RuntimeError as le:
+                        log_event("warn", msg=f"label creation failed: {le}")
+                _record_writeback(placeholder_id, "needs_human", identifier)
+                log_event("writeback_ok", platform_id=identifier, fallback=True)
+            except Exception as e3:
+                log_event("writeback_failed", platform_id=identifier, error=str(e3))
             return "human"
 
     # Execute decision
@@ -467,11 +498,23 @@ def handle_blocked(
             _register_model_failure(decision.get("error_category", "unknown"))
             return
         if decision.get("_parse_failed"):
-            # Two parse failures → fallback comment
+            # Two parse failures → fallback comment (v1.2 §5)
+            # Write fallback directly — don't wrap in writeback_needs_human format
             _clear_model_failure()
-            writeback_needs_human(client, platform_id, task_id,
-                                  S7_FALLBACK_BLOCKED, "")
-            log_event("writeback_ok", platform_id=platform_id, fallback=True)
+            try:
+                client.save_comment_sync(platform_id, S7_FALLBACK_BLOCKED)
+                try:
+                    client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                except RuntimeError:
+                    try:
+                        client.create_issue_label_sync(HUMAN_LABEL)
+                        client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                    except RuntimeError as le:
+                        log_event("warn", msg=f"label creation failed: {le}")
+                _record_writeback(task_id, "needs_human", platform_id)
+                log_event("writeback_ok", platform_id=platform_id, fallback=True)
+            except Exception as e:
+                log_event("writeback_failed", platform_id=platform_id, error=str(e))
             return
 
     _clear_model_failure()
@@ -530,17 +573,69 @@ def handle_proposal(
         _register_model_failure(decision.get("error_category", "unknown"))
         return
 
+    # S7 (v1.2 §5): parse failed → retry once; still failed → fallback
+    if decision.get("_parse_failed"):
+        log_event("rejected", platform_id=platform_id, rule="parse_error",
+                  detail=decision.get("reason", ""))
+        decision = call_model(env, retry_error=decision.get("reason", "parse error"))
+        if decision.get("_model_unavailable"):
+            log_event("model_unavailable", platform_id=platform_id,
+                      error_category=decision.get("error_category", "unknown"))
+            _register_model_failure(decision.get("error_category", "unknown"))
+            return
+        if decision.get("_parse_failed"):
+            # Two parse failures → archive proposal, write fallback on parent requirement
+            _clear_model_failure()
+            _archive_task(task_id)
+            try:
+                client.save_comment_sync(platform_id, S7_FALLBACK_PLANNING)
+                try:
+                    client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                except RuntimeError:
+                    try:
+                        client.create_issue_label_sync(HUMAN_LABEL)
+                        client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                    except RuntimeError as le:
+                        log_event("warn", msg=f"label creation failed: {le}")
+                log_event("writeback_ok", platform_id=platform_id, fallback=True)
+            except Exception as e:
+                log_event("writeback_failed", platform_id=platform_id, error=str(e))
+            return
+
     _clear_model_failure()
 
     try:
         validate(decision, env)
     except ValidationError as e:
         log_event("rejected", platform_id=platform_id, rule=e.rule, detail=e.detail)
-        # Archive proposal, write needs_human
-        _archive_task(task_id)
-        writeback_needs_human(client, platform_id, task_id,
-                              f"提案处理失败：{e.rule}", "查看提案详情")
-        return
+        # Retry once
+        decision = call_model(env, retry_error=str(e))
+        if decision.get("_model_unavailable"):
+            log_event("model_unavailable", platform_id=platform_id,
+                      error_category=decision.get("error_category", "unknown"))
+            _register_model_failure(decision.get("error_category", "unknown"))
+            return
+        _clear_model_failure()
+        try:
+            validate(decision, env)
+        except ValidationError as e2:
+            # Two failures → archive proposal, write fallback
+            log_event("rejected", platform_id=platform_id, rule=e2.rule, detail=e2.detail, retry=True)
+            _archive_task(task_id)
+            try:
+                client.save_comment_sync(platform_id, S7_FALLBACK_PLANNING)
+                try:
+                    client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                except RuntimeError:
+                    try:
+                        client.create_issue_label_sync(HUMAN_LABEL)
+                        client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                    except RuntimeError as le:
+                        log_event("warn", msg=f"label creation failed: {le}")
+                log_event("writeback_ok", platform_id=platform_id, fallback=True)
+            except Exception as e3:
+                log_event("writeback_failed", platform_id=platform_id, error=str(e3))
+            return
 
     d = decision.get("decision")
     if d == "plan":
