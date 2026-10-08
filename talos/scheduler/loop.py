@@ -42,11 +42,10 @@ from talos.scheduler.board import (
 )
 from talos.scheduler.validate import validate, ValidationError
 from talos.scheduler.writeback import (
+    writeback_blocked,
     writeback_delivered,
     writeback_needs_human,
     writeback_planned,
-    HUMAN_LABEL,
-    _record_writeback,
 )
 
 
@@ -200,29 +199,16 @@ def plan_requirement(
             return ""
         if decision.get("_parse_failed"):
             # Two parse failures → fallback comment (v1.2 §5)
-            # Write fallback directly to Flow — don't go through writeback_needs_human
-            # because that wraps the summary in "[Talos] 需人工介入：...；需要：..." format.
             _clear_model_failure()
             log_event("placeholder", platform_id=identifier, category="parse_error", retry=True)
             placeholder_id = _create_placeholder(client, identifier, requirement,
                                 category="parse_error",
                                 summary="调度器两次输出均无法解析",
                                 needed="请人工拆解此需求")
-            # Flow comment = fallback text verbatim (no wrapper)
-            try:
-                client.save_comment_sync(identifier, S7_FALLBACK_PLANNING)
-                try:
-                    client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
-                except RuntimeError:
-                    try:
-                        client.create_issue_label_sync(HUMAN_LABEL)
-                        client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
-                    except RuntimeError as le:
-                        log_event("warn", msg=f"label creation failed: {le}")
-                _record_writeback(placeholder_id, "needs_human", identifier)
-                log_event("writeback_ok", platform_id=identifier, fallback=True)
-            except Exception as e:
-                log_event("writeback_failed", platform_id=identifier, error=str(e))
+            # Flow comment = fallback text verbatim via writeback_needs_human
+            writeback_needs_human(client, identifier, placeholder_id,
+                                summary="", needed="",
+                                raw_body=S7_FALLBACK_PLANNING)
             return "human"
 
     # Model responded → clear failure timer
@@ -257,20 +243,9 @@ def plan_requirement(
                                 needed="请人工拆解此需求")
             log_event("placeholder", platform_id=identifier, category="调度器输出无效")
             # S7 (v1.2 §5): two validation failures → fallback comment
-            try:
-                client.save_comment_sync(identifier, S7_FALLBACK_PLANNING)
-                try:
-                    client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
-                except RuntimeError:
-                    try:
-                        client.create_issue_label_sync(HUMAN_LABEL)
-                        client.save_issue_labels_sync(identifier, [HUMAN_LABEL])
-                    except RuntimeError as le:
-                        log_event("warn", msg=f"label creation failed: {le}")
-                _record_writeback(placeholder_id, "needs_human", identifier)
-                log_event("writeback_ok", platform_id=identifier, fallback=True)
-            except Exception as e3:
-                log_event("writeback_failed", platform_id=identifier, error=str(e3))
+            writeback_needs_human(client, identifier, placeholder_id,
+                                summary="", needed="",
+                                raw_body=S7_FALLBACK_PLANNING)
             return "human"
 
     # Execute decision
@@ -508,22 +483,9 @@ def handle_blocked(
             return
         if decision.get("_parse_failed"):
             # Two parse failures → fallback comment (v1.2 §5)
-            # Write fallback directly — don't wrap in writeback_needs_human format
             _clear_model_failure()
-            try:
-                client.save_comment_sync(platform_id, S7_FALLBACK_BLOCKED)
-                try:
-                    client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
-                except RuntimeError:
-                    try:
-                        client.create_issue_label_sync(HUMAN_LABEL)
-                        client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
-                    except RuntimeError as le:
-                        log_event("warn", msg=f"label creation failed: {le}")
-                _record_writeback(task_id, "needs_human", platform_id)
-                log_event("writeback_ok", platform_id=platform_id, fallback=True)
-            except Exception as e:
-                log_event("writeback_failed", platform_id=platform_id, error=str(e))
+            writeback_blocked(client, platform_id, task_id,
+                            raw_body=S7_FALLBACK_BLOCKED)
             return
 
     _clear_model_failure()
@@ -594,21 +556,13 @@ def handle_proposal(
             return
         if decision.get("_parse_failed"):
             # Two parse failures → archive proposal, write fallback on parent requirement
+            # v1.2 §3.7: do NOT create #0 placeholder; write back on parent task
             _clear_model_failure()
             _archive_task(task_id)
-            try:
-                client.save_comment_sync(platform_id, S7_FALLBACK_PLANNING)
-                try:
-                    client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
-                except RuntimeError:
-                    try:
-                        client.create_issue_label_sync(HUMAN_LABEL)
-                        client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
-                    except RuntimeError as le:
-                        log_event("warn", msg=f"label creation failed: {le}")
-                log_event("writeback_ok", platform_id=platform_id, fallback=True)
-            except Exception as e:
-                log_event("writeback_failed", platform_id=platform_id, error=str(e))
+            # Write fallback to parent requirement via writeback_needs_human
+            writeback_needs_human(client, platform_id, task_id,
+                                summary="", needed="",
+                                raw_body=S7_FALLBACK_PLANNING)
             return
 
     _clear_model_failure()
@@ -629,21 +583,12 @@ def handle_proposal(
             validate(decision, env)
         except ValidationError as e2:
             # Two failures → archive proposal, write fallback
+            # v1.2 §3.7: do NOT create #0 placeholder; write back on parent task
             log_event("rejected", platform_id=platform_id, rule=e2.rule, detail=e2.detail, retry=True)
             _archive_task(task_id)
-            try:
-                client.save_comment_sync(platform_id, S7_FALLBACK_PLANNING)
-                try:
-                    client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
-                except RuntimeError:
-                    try:
-                        client.create_issue_label_sync(HUMAN_LABEL)
-                        client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
-                    except RuntimeError as le:
-                        log_event("warn", msg=f"label creation failed: {le}")
-                log_event("writeback_ok", platform_id=platform_id, fallback=True)
-            except Exception as e3:
-                log_event("writeback_failed", platform_id=platform_id, error=str(e3))
+            writeback_needs_human(client, platform_id, task_id,
+                                summary="", needed="",
+                                raw_body=S7_FALLBACK_PLANNING)
             return
 
     d = decision.get("decision")
@@ -900,10 +845,71 @@ def _comment_task(task_id: str, body: str) -> None:
 
 
 def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
-    """Replay pending writebacks for a requirement (I19)."""
-    # Simplified: check if any tasks need writeback
-    # Full implementation would scan comments for markers
-    pass
+    """Replay pending writebacks for a requirement (I19 v1.2).
+
+    Covers four kinds: planned, needs_human, blocked, delivered.
+
+    For each task belonging to this requirement:
+    1. Skip if "已回写" marker exists (already done).
+    2. Look for a "待回写 <kind> <platform_id>: <text>" pending comment.
+    3. If found, replay the exact text to Flow, then write "已回写" marker.
+
+    The pending comment stores the full Flow comment text from the first
+    attempt, so replay content is always identical to the original.
+    """
+    from talos.scheduler.board import (
+        get_placeholder_task,
+        get_existing_tasks,
+        has_writeback_marker,
+    )
+    from talos.scheduler.writeback import _get_pending_writeback, _record_writeback as _record_writeback_local
+
+    # Candidate tasks: #0 placeholder + #1+ real tasks
+    candidates: list[tuple[str, str]] = []  # (task_id, kind)
+
+    placeholder = get_placeholder_task(platform_id)
+    if placeholder:
+        # Placeholder can have needs_human or blocked pending
+        for kind in ("needs_human", "blocked"):
+            if not has_writeback_marker(placeholder["id"], kind, platform_id):
+                candidates.append((placeholder["id"], kind))
+
+    # Real tasks can have planned or delivered pending
+    for t in get_existing_tasks(platform_id):
+        tid = t.get("task_id") or t.get("id", "")
+        if not tid:
+            continue
+        for kind in ("planned", "delivered", "needs_human", "blocked"):
+            if not has_writeback_marker(tid, kind, platform_id):
+                candidates.append((tid, kind))
+
+    for task_id, kind in candidates:
+        pending = _get_pending_writeback(task_id, kind, platform_id)
+        if pending is None:
+            continue  # No pending comment for this kind
+
+        # Replay: write the exact same text to Flow
+        try:
+            if kind == "needs_human":
+                # needs_human also tries label
+                writeback_needs_human(client, platform_id, task_id,
+                                    summary="", needed="", raw_body=pending)
+            elif kind == "blocked":
+                # blocked also tries label
+                writeback_blocked(client, platform_id, task_id, raw_body=pending)
+            elif kind == "planned":
+                client.save_comment_sync(platform_id, pending)
+                _record_writeback_local(task_id, "planned", platform_id)
+                log_event("writeback_ok", writeback_kind="planned",
+                         platform_id=platform_id, replay=True)
+            elif kind == "delivered":
+                client.save_comment_sync(platform_id, pending)
+                _record_writeback_local(task_id, "delivered", platform_id)
+                log_event("writeback_ok", writeback_kind="delivered",
+                         platform_id=platform_id, replay=True)
+        except Exception as e:
+            log_event("writeback_failed", writeback_kind=kind,
+                     platform_id=platform_id, error=str(e), replay=True)
 
 
 def _check_delivered(client: SchedulerFlowClient) -> None:

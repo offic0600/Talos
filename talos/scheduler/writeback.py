@@ -5,7 +5,13 @@ TALOS_FLOW_STATE_WRITE (default false, §8 Flow status bug).
 
 Writeback tracking (I20): success is recorded as a kanban comment on the
 corresponding task. If the marker is absent, the next tick retries.
+
+I19 retry (v1.2): Before writing to Flow, a "pending writeback" comment is
+written to the kanban task containing the full Flow comment text. If the
+Flow write fails, the next tick reads this pending comment and replays the
+exact same text — no reconstruction from task body.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -18,11 +24,52 @@ from talos.scheduler.constants import (
     log_event,
 )
 from talos.scheduler.flow import SchedulerFlowClient
-from talos.scheduler.board import has_writeback_marker
+from talos.scheduler.board import has_writeback_marker, get_task_comments
 
 
 # Label name for human intervention (§5)
 HUMAN_LABEL = "需人工介入"
+
+
+# ── Pending writeback markers (I19 v1.2) ──────────────────────────────────
+# Before writing to Flow, we record the full comment text as a kanban comment:
+#   [调度器] 待回写 <kind> <platform_id>: <full text>
+# On success, we write:
+#   [调度器] 已回写 <kind> <platform_id>
+# On replay, we read the pending comment to get the exact original text.
+
+
+def _record_pending_writeback(task_id: str, kind: str, key: str, body: str) -> None:
+    """Record pending writeback with full comment text (I19 v1.2)."""
+    from hermes_cli.kanban_db import add_comment
+    import sqlite3
+    from talos.scheduler.constants import KANBAN_DB
+
+    marker = f"[调度器] 待回写 {kind} {key}: {body}"
+    try:
+        if KANBAN_DB is None:
+            raise RuntimeError("KANBAN_DB not configured")
+        conn = sqlite3.connect(str(KANBAN_DB))
+        conn.row_factory = sqlite3.Row
+        try:
+            add_comment(conn, task_id, SCHEDULER_AUTHOR, marker)
+        finally:
+            conn.close()
+    except Exception as e:
+        log_event("error", msg=f"failed to record pending writeback: {e}")
+
+
+def _get_pending_writeback(task_id: str, kind: str, key: str) -> Optional[str]:
+    """Read the pending writeback comment and extract the full text.
+
+    Returns the original Flow comment text, or None if no pending comment exists.
+    """
+    comments = get_task_comments(task_id)
+    prefix = f"[调度器] 待回写 {kind} {key}: "
+    for c in comments:
+        if c.startswith(prefix):
+            return c[len(prefix):]
+    return None
 
 
 def writeback_planned(
@@ -42,6 +89,9 @@ def writeback_planned(
     titles = "; ".join(f"{t.get('title', '')} ({t.get('task_id', '')})" for t in tasks)
     body = f"[Talos] 已规划 {len(tasks)} 个任务：{titles}；理由：{reason}"
 
+    # I19: record pending writeback with full text before attempting Flow
+    _record_pending_writeback(task_id, "planned", platform_id, body)
+
     try:
         client.save_comment_sync(platform_id, body)
         _record_writeback(task_id, "planned", platform_id)
@@ -60,12 +110,21 @@ def writeback_needs_human(
     task_id: str,
     summary: str,
     needed: str,
+    raw_body: Optional[str] = None,
 ) -> bool:
-    """Write needs_human comment + label to Flow (§5)."""
+    """Write needs_human comment + label to Flow (§5).
+
+    If raw_body is provided, use it verbatim as the Flow comment instead of
+    building the default "[Talos] 需人工介入：{summary}；需要：{needed}" format.
+    This is used by S7 fallback (v1.2 §5) where the comment text is fixed.
+    """
     if has_writeback_marker(task_id, "needs_human", platform_id):
         return True
 
-    body = f"[Talos] 需人工介入：{summary}；需要：{needed}"
+    body = raw_body if raw_body is not None else f"[Talos] 需人工介入：{summary}；需要：{needed}"
+
+    # I19: record pending writeback with full text before attempting Flow
+    _record_pending_writeback(task_id, "needs_human", platform_id, body)
 
     try:
         client.save_comment_sync(platform_id, body)
@@ -84,6 +143,46 @@ def writeback_needs_human(
         return True
     except Exception as e:
         log_event("writeback_failed", writeback_kind="needs_human", platform_id=platform_id, error=str(e))
+        return False
+
+
+def writeback_blocked(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    task_id: str,
+    raw_body: Optional[str] = None,
+    summary: str = "",
+    needed: str = "",
+) -> bool:
+    """Write blocked fallback comment to Flow (§3.6 v1.2 §5).
+
+    Used by handle_blocked when model fails twice. Writes the fixed fallback
+    text as a Flow comment with kind='blocked' for I19 replay tracking.
+    """
+    if has_writeback_marker(task_id, "blocked", platform_id):
+        return True
+
+    body = raw_body if raw_body is not None else f"[Talos] 需人工介入：{summary}；需要：{needed}"
+
+    # I19: record pending writeback with full text before attempting Flow
+    _record_pending_writeback(task_id, "blocked", platform_id, body)
+
+    try:
+        client.save_comment_sync(platform_id, body)
+        # Try to add label
+        try:
+            client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+        except RuntimeError:
+            try:
+                client.create_issue_label_sync(HUMAN_LABEL)
+                client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+            except RuntimeError as le:
+                log_event("warn", msg=f"label creation failed: {le}")
+        _record_writeback(task_id, "blocked", platform_id)
+        log_event("writeback_ok", writeback_kind="blocked", platform_id=platform_id)
+        return True
+    except Exception as e:
+        log_event("writeback_failed", writeback_kind="blocked", platform_id=platform_id, error=str(e))
         return False
 
 
@@ -106,6 +205,9 @@ def writeback_delivered(
         elif art.get("kind") == "platform_attachment":
             parts.append(f"附件: {art.get('title', art.get('filename', ''))}")
     body = f"[Talos] 已交付：{'; '.join(parts) if parts else '无制品'}"
+
+    # I19: record pending writeback with full text before attempting Flow
+    _record_pending_writeback(task_id, "delivered", platform_id, body)
 
     try:
         client.save_comment_sync(platform_id, body)

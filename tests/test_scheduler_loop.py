@@ -335,9 +335,11 @@ class TestSchedulerLoopReplan:
         conn.commit()
         conn.close()
 
-        # Now the requirement is updated (newer updatedAt)
+        # Now the requirement is updated (newer updatedAt — must be after old_time)
+        from datetime import datetime, timezone
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         fake_client.set_issues([_make_requirement("XN3RJ-75757", "需求D",
-                                                   updated_at="2026-09-30T12:00:00Z")])
+                                                   updated_at=now_str)])
 
         decision = _plan_decision("XN3RJ-75757", [
             {"key": "t1", "title": "重新规划任务", "body": "## 目标\nD\n\n## 验收条件\n- d\n",

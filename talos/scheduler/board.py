@@ -259,12 +259,17 @@ def get_blocked_tasks() -> list[dict]:
 
 
 def requirements_all_done(platform_id: str) -> bool:
-    """Check if all tasks for a requirement are done (§3.1 writeback delivered)."""
+    """Check if all tasks for a requirement are done (§3.1 writeback delivered).
+
+    Excludes #0 placeholder tasks (NOT LIKE '%#0') and archived tasks.
+    Archived proposals (e.g. XN3RJ-PROP#prop1) should not block delivered writeback.
+    """
     conn = _connect()
     try:
         rows = conn.execute(
             "SELECT status FROM tasks WHERE idempotency_key LIKE ? || '%' "
-            "AND idempotency_key NOT LIKE '%#0'",
+            "AND idempotency_key NOT LIKE '%#0' "
+            "AND status != 'archived'",
             (platform_id,)
         ).fetchall()
         if not rows:
