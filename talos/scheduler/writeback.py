@@ -72,6 +72,42 @@ def _get_pending_writeback(task_id: str, kind: str, key: str) -> Optional[str]:
     return None
 
 
+def _get_all_pending_writebacks(task_id: str, kind: str) -> list[tuple[str, str]]:
+    """Find all pending writebacks for a kind on a task (v1.3 §5).
+
+    For blocked kind, key is event_id (varies per block event), so we can't
+    search by a single key. This scans all comments and extracts every
+    (key, text) pair that has a pending marker but no matching done marker.
+
+    Returns list of (key, full_text) tuples.
+    """
+    comments = get_task_comments(task_id)
+    prefix = f"[调度器] 待回写 {kind} "
+    done_marker_prefix = f"[调度器] 已回写 {kind} "
+
+    done_keys = set()
+    for c in comments:
+        if c.startswith(done_marker_prefix):
+            # Extract key (everything after prefix, no trailing colon/text)
+            key_part = c[len(done_marker_prefix):].strip()
+            done_keys.add(key_part)
+
+    results = []
+    for c in comments:
+        if c.startswith(prefix):
+            # Format: [调度器] 待回写 <kind> <key>: <text>
+            rest = c[len(prefix):]
+            # Split on first ": " to separate key from text
+            if ": " in rest:
+                key, text = rest.split(": ", 1)
+            else:
+                key = rest
+                text = ""
+            if key not in done_keys:
+                results.append((key, text))
+    return results
+
+
 def writeback_planned(
     client: SchedulerFlowClient,
     platform_id: str,
@@ -150,22 +186,25 @@ def writeback_blocked(
     client: SchedulerFlowClient,
     platform_id: str,
     task_id: str,
+    event_id: Optional[str] = None,
     raw_body: Optional[str] = None,
     summary: str = "",
     needed: str = "",
 ) -> bool:
-    """Write blocked fallback comment to Flow (§3.6 v1.2 §5).
+    """Write blocked comment to Flow (§3.6, v1.3 §5).
 
-    Used by handle_blocked when model fails twice. Writes the fixed fallback
-    text as a Flow comment with kind='blocked' for I19 replay tracking.
+    key = event_id (the blocked event's task_events.id), per v1.3 §3.6.
+    If event_id is None, falls back to platform_id (legacy, should not happen).
+    Records on the blocked task, NOT a placeholder.
     """
-    if has_writeback_marker(task_id, "blocked", platform_id):
+    key = event_id if event_id is not None else platform_id
+    if has_writeback_marker(task_id, "blocked", key):
         return True
 
     body = raw_body if raw_body is not None else f"[Talos] 需人工介入：{summary}；需要：{needed}"
 
     # I19: record pending writeback with full text before attempting Flow
-    _record_pending_writeback(task_id, "blocked", platform_id, body)
+    _record_pending_writeback(task_id, "blocked", key, body)
 
     try:
         client.save_comment_sync(platform_id, body)
@@ -178,11 +217,13 @@ def writeback_blocked(
                 client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
             except RuntimeError as le:
                 log_event("warn", msg=f"label creation failed: {le}")
-        _record_writeback(task_id, "blocked", platform_id)
-        log_event("writeback_ok", writeback_kind="blocked", platform_id=platform_id)
+        _record_writeback(task_id, "blocked", key)
+        log_event("writeback_ok", writeback_kind="blocked", platform_id=platform_id,
+                  event_id=event_id)
         return True
     except Exception as e:
-        log_event("writeback_failed", writeback_kind="blocked", platform_id=platform_id, error=str(e))
+        log_event("writeback_failed", writeback_kind="blocked", platform_id=platform_id,
+                  event_id=event_id, error=str(e))
         return False
 
 

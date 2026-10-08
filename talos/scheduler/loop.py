@@ -33,6 +33,7 @@ from talos.scheduler.board import (
     board_has_real_tasks,
     get_blocked_tasks,
     get_existing_tasks,
+    get_latest_block_event_id,
     get_placeholder_task,
     get_roster,
     get_triage_tasks,
@@ -484,7 +485,9 @@ def handle_blocked(
         if decision.get("_parse_failed"):
             # Two parse failures → fallback comment (v1.2 §5)
             _clear_model_failure()
+            event_id = get_latest_block_event_id(task_id)
             writeback_blocked(client, platform_id, task_id,
+                            event_id=str(event_id) if event_id else None,
                             raw_body=S7_FALLBACK_BLOCKED)
             return
 
@@ -501,9 +504,13 @@ def handle_blocked(
             "needed_from_human": "查看任务详情",
         }
 
+    # v1.3 §3.6: blocked uses kind=blocked, key=event_id (not needs_human)
     hi = decision.get("human_intervention", {})
-    writeback_needs_human(client, platform_id, task_id,
-                          hi.get("summary", ""), hi.get("needed_from_human", ""))
+    event_id = get_latest_block_event_id(task_id)
+    body = f"[Talos] 需人工介入：{hi.get('summary', '')}；需要：{hi.get('needed_from_human', '')}"
+    writeback_blocked(client, platform_id, task_id,
+                      event_id=str(event_id) if event_id else None,
+                      raw_body=body)
 
 
 def handle_proposal(
@@ -873,26 +880,38 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
         get_existing_tasks,
         has_writeback_marker,
     )
-    from talos.scheduler.writeback import _get_pending_writeback, _record_writeback as _record_writeback_local
+    from talos.scheduler.writeback import _get_pending_writeback, _get_all_pending_writebacks, _record_writeback as _record_writeback_local
 
     # Candidate tasks: #0 placeholder + #1+ real tasks
     candidates: list[tuple[str, str]] = []  # (task_id, kind)
 
     placeholder = get_placeholder_task(platform_id)
     if placeholder:
-        # Placeholder can have needs_human or blocked pending
-        for kind in ("needs_human", "blocked"):
+        # Placeholder can have needs_human pending
+        for kind in ("needs_human",):
             if not has_writeback_marker(placeholder["id"], kind, platform_id):
                 candidates.append((placeholder["id"], kind))
 
-    # Real tasks can have planned or delivered pending
+    # Real tasks can have planned, delivered, needs_human, or blocked pending
     for t in get_existing_tasks(platform_id):
         tid = t.get("task_id") or t.get("id", "")
         if not tid:
             continue
-        for kind in ("planned", "delivered", "needs_human", "blocked"):
+        for kind in ("planned", "delivered", "needs_human"):
             if not has_writeback_marker(tid, kind, platform_id):
                 candidates.append((tid, kind))
+        # blocked uses event_id as key, scan all pending (v1.3 §3.6)
+        blocked_pendings = _get_all_pending_writebacks(tid, "blocked")
+        for event_key, pending_text in blocked_pendings:
+            try:
+                client.save_comment_sync(platform_id, pending_text)
+                _record_writeback_local(tid, "blocked", event_key)
+                log_event("writeback_ok", writeback_kind="blocked",
+                         platform_id=platform_id, event_id=event_key, replay=True)
+            except Exception as e:
+                log_event("writeback_failed", writeback_kind="blocked",
+                         platform_id=platform_id, event_id=event_key,
+                         error=str(e), replay=True)
 
     for task_id, kind in candidates:
         pending = _get_pending_writeback(task_id, kind, platform_id)
@@ -905,9 +924,6 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
                 # needs_human also tries label
                 writeback_needs_human(client, platform_id, task_id,
                                     summary="", needed="", raw_body=pending)
-            elif kind == "blocked":
-                # blocked also tries label
-                writeback_blocked(client, platform_id, task_id, raw_body=pending)
             elif kind == "planned":
                 client.save_comment_sync(platform_id, pending)
                 _record_writeback_local(task_id, "planned", platform_id)

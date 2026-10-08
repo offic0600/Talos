@@ -339,3 +339,23 @@ def is_proposal(task: dict) -> bool:
     """
     body = task.get("body", "")
     return "proposal_of:" in body
+
+
+def get_latest_block_event_id(task_id: str) -> Optional[int]:
+    """Get the latest 'blocked' event id from task_events (v1.3 §3.6).
+
+    Returns the task_events.id of the most recent 'blocked' kind event,
+    or None if no blocked event exists.
+    """
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT id FROM task_events WHERE task_id = ? AND kind = 'blocked' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,)
+        ).fetchone()
+        return row["id"] if row else None
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
