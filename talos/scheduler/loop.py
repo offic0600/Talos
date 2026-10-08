@@ -594,8 +594,10 @@ def handle_proposal(
     d = decision.get("decision")
     if d == "plan":
         # Create formal task, archive proposal
+        # v1.3 R12: idempotency_key = <pid>#p<proposal_task_id>
         _create_tasks(client, platform_id, {"identifier": platform_id}, decision,
-                      {"tenant": FLOW_TEAM, "platform_id": platform_id})
+                      {"tenant": FLOW_TEAM, "platform_id": platform_id},
+                      proposal_task_id=task_id)
         _archive_task(task_id)
         log_event("planned", platform_id=platform_id, source="proposal")
     elif d == "discard":
@@ -667,8 +669,13 @@ def _create_tasks(
     requirement: dict,
     decision: dict,
     bindings: dict,
+    proposal_task_id: Optional[str] = None,
 ) -> list[dict]:
-    """Create tasks on the board (设计 §3.5). Returns list of created task dicts."""
+    """Create tasks on the board (设计 §3.5). Returns list of created task dicts.
+
+    When proposal_task_id is set (§3.7), idempotency_key uses
+    '<platform_id>#p<proposal_task_id>' (v1.3 R12) instead of '<platform_id>#<n>'.
+    """
     from hermes_cli.kanban_db import create_task
 
     tasks_out = []
@@ -698,7 +705,11 @@ def _create_tasks(
             # Map depends_on keys to task IDs
             parents = [key_to_task_id[k] for k in task.get("depends_on", []) if k in key_to_task_id]
 
-            idempotency_key = f"{platform_id}#{n}"
+            # v1.3 R12: proposal tasks use <pid>#p<proposal_task_id>
+            if proposal_task_id is not None:
+                idempotency_key = f"{platform_id}#p{proposal_task_id}"
+            else:
+                idempotency_key = f"{platform_id}#{n}"
 
             task_id = create_task(
                 conn,
