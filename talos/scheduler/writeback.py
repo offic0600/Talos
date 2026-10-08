@@ -144,23 +144,28 @@ def writeback_needs_human(
     client: SchedulerFlowClient,
     platform_id: str,
     task_id: str,
-    summary: str,
-    needed: str,
+    summary: str = "",
+    needed: str = "",
     raw_body: Optional[str] = None,
+    key: Optional[str] = None,
 ) -> bool:
     """Write needs_human comment + label to Flow (§5).
 
     If raw_body is provided, use it verbatim as the Flow comment instead of
     building the default "[Talos] 需人工介入：{summary}；需要：{needed}" format.
     This is used by S7 fallback (v1.2 §5) where the comment text is fixed.
+
+    key: writeback dedup key (v1.3 §5). Defaults to platform_id (需求号).
+    For proposal fallback, pass key=task_id (提案任务号).
     """
-    if has_writeback_marker(task_id, "needs_human", platform_id):
+    wb_key = key if key is not None else platform_id
+    if has_writeback_marker(task_id, "needs_human", wb_key):
         return True
 
     body = raw_body if raw_body is not None else f"[Talos] 需人工介入：{summary}；需要：{needed}"
 
     # I19: record pending writeback with full text before attempting Flow
-    _record_pending_writeback(task_id, "needs_human", platform_id, body)
+    _record_pending_writeback(task_id, "needs_human", wb_key, body)
 
     try:
         client.save_comment_sync(platform_id, body)
@@ -174,7 +179,7 @@ def writeback_needs_human(
                 client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
             except RuntimeError as le:
                 log_event("warn", msg=f"label creation failed: {le}")
-        _record_writeback(task_id, "needs_human", platform_id)
+        _record_writeback(task_id, "needs_human", wb_key)
         log_event("writeback_ok", writeback_kind="needs_human", platform_id=platform_id)
         return True
     except Exception as e:

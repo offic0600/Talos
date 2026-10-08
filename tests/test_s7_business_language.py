@@ -552,8 +552,9 @@ class TestS7FallbackFlowComments:
             "SELECT body FROM task_comments WHERE task_id = 't_proposal' ORDER BY created_at"
         ).fetchall()
         comment_texts = [c["body"] for c in comments]
-        has_pending = any("[调度器] 待回写 needs_human XN3RJ-PROP:" in c for c in comment_texts)
-        has_done = any("[调度器] 已回写 needs_human XN3RJ-PROP" in c for c in comment_texts)
+        # v1.3 §5: key=提案任务号 (task_id), not platform_id
+        has_pending = any("[调度器] 待回写 needs_human t_proposal:" in c for c in comment_texts)
+        has_done = any("[调度器] 已回写 needs_human t_proposal" in c for c in comment_texts)
         assert has_pending, f"pending writeback marker missing on proposal task: {comment_texts}"
         assert has_done, f"writeback done marker missing on proposal task: {comment_texts}"
         conn.close()

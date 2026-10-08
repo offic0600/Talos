@@ -567,9 +567,11 @@ def handle_proposal(
             _clear_model_failure()
             _archive_task(task_id)
             # Write fallback to parent requirement via writeback_needs_human
+            # v1.3 §5: key=提案任务号 (task_id), not platform_id
             writeback_needs_human(client, platform_id, task_id,
                                 summary="", needed="",
-                                raw_body=S7_FALLBACK_PLANNING)
+                                raw_body=S7_FALLBACK_PLANNING,
+                                key=task_id)
             return
 
     _clear_model_failure()
@@ -593,9 +595,11 @@ def handle_proposal(
             # v1.2 §3.7: do NOT create #0 placeholder; write back on parent task
             log_event("rejected", platform_id=platform_id, rule=e2.rule, detail=e2.detail, retry=True)
             _archive_task(task_id)
+            # v1.3 §5: key=提案任务号 (task_id)
             writeback_needs_human(client, platform_id, task_id,
                                 summary="", needed="",
-                                raw_body=S7_FALLBACK_PLANNING)
+                                raw_body=S7_FALLBACK_PLANNING,
+                                key=task_id)
             return
 
     d = decision.get("decision")
@@ -613,8 +617,10 @@ def handle_proposal(
     elif d == "human":
         _archive_task(task_id)
         hi = decision.get("human_intervention", {})
+        # v1.3 §5: key=提案任务号 (task_id)
         writeback_needs_human(client, platform_id, task_id,
-                              hi.get("summary", ""), hi.get("needed_from_human", ""))
+                              hi.get("summary", ""), hi.get("needed_from_human", ""),
+                              key=task_id)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -887,19 +893,30 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
 
     placeholder = get_placeholder_task(platform_id)
     if placeholder:
-        # Placeholder can have needs_human pending
-        for kind in ("needs_human",):
-            if not has_writeback_marker(placeholder["id"], kind, platform_id):
-                candidates.append((placeholder["id"], kind))
+        # Placeholder (#0) needs_human uses key=platform_id (需求号)
+        if not has_writeback_marker(placeholder["id"], "needs_human", platform_id):
+            candidates.append((placeholder["id"], "needs_human"))
 
     # Real tasks can have planned, delivered, needs_human, or blocked pending
     for t in get_existing_tasks(platform_id):
         tid = t.get("task_id") or t.get("id", "")
         if not tid:
             continue
-        for kind in ("planned", "delivered", "needs_human"):
+        for kind in ("planned", "delivered"):
             if not has_writeback_marker(tid, kind, platform_id):
                 candidates.append((tid, kind))
+        # needs_human on real tasks: key may be task_id (proposal) or platform_id
+        nh_pendings = _get_all_pending_writebacks(tid, "needs_human")
+        for nh_key, pending_text in nh_pendings:
+            try:
+                writeback_needs_human(client, platform_id, tid,
+                                    summary="", needed="", raw_body=pending_text,
+                                    key=nh_key)
+                log_event("writeback_ok", writeback_kind="needs_human",
+                         platform_id=platform_id, replay=True)
+            except Exception as e:
+                log_event("writeback_failed", writeback_kind="needs_human",
+                         platform_id=platform_id, error=str(e), replay=True)
         # blocked uses event_id as key, scan all pending (v1.3 §3.6)
         blocked_pendings = _get_all_pending_writebacks(tid, "blocked")
         for event_key, pending_text in blocked_pendings:
