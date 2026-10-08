@@ -342,15 +342,18 @@ def is_proposal(task: dict) -> bool:
 
 
 def get_latest_block_event_id(task_id: str) -> Optional[int]:
-    """Get the latest 'blocked' event id from task_events (v1.3 §3.6).
+    """Get the latest block event id from task_events (v1.3 §3.6).
 
-    Returns the task_events.id of the most recent 'blocked' kind event,
-    or None if no blocked event exists.
+    Returns the task_events.id of the most recent 'blocked' or
+    'block_loop_detected' event (kernel uses 'block_loop_detected' when
+    a task is blocked twice for the same reason and moves to triage).
+    Returns None if no block event exists.
     """
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT id FROM task_events WHERE task_id = ? AND kind = 'blocked' "
+            "SELECT id FROM task_events WHERE task_id = ? "
+            "AND kind IN ('blocked', 'block_loop_detected') "
             "ORDER BY id DESC LIMIT 1",
             (task_id,)
         ).fetchone()
