@@ -57,15 +57,16 @@ def board_has_real_tasks(platform_id: str) -> bool:
     """Check if the board has non-placeholder tasks (#1+) for a requirement.
 
     A placeholder has idempotency_key ending in '#0'.
+    Uses prefix '<pid>#' (v1.3 R13) so XN3RJ-1 doesn't match XN3RJ-10.
     """
     conn = _connect()
     try:
         row = conn.execute(
             "SELECT COUNT(*) as cnt FROM tasks "
-            "WHERE idempotency_key LIKE ? || '#%' "
+            "WHERE idempotency_key LIKE ? || '%' "
             "AND idempotency_key NOT LIKE '%#0' "
             "AND status != 'archived'",
-            (platform_id,)
+            (f"{platform_id}#",)
         ).fetchone()
         return row["cnt"] > 0
     finally:
@@ -189,6 +190,7 @@ def _parse_skill_md(path: Path) -> Optional[dict]:
 def get_existing_tasks(platform_id: str) -> list[dict]:
     """Get all tasks with idempotency_key prefix matching platform_id (§4).
 
+    Uses prefix '<pid>#' (v1.3 R13) so XN3RJ-1 doesn't match XN3RJ-10.
     Used for existing_tasks in the envelope (judging duplicates).
     """
     conn = _connect()
@@ -196,7 +198,7 @@ def get_existing_tasks(platform_id: str) -> list[dict]:
         rows = conn.execute(
             "SELECT id, title, status, skills, idempotency_key, assignee "
             "FROM tasks WHERE idempotency_key LIKE ? || '%'",
-            (platform_id,)
+            (f"{platform_id}#",)
         ).fetchall()
         result = []
         for row in rows:
@@ -262,6 +264,7 @@ def requirements_all_done(platform_id: str) -> bool:
     """Check if all tasks for a requirement are done (§3.1 writeback delivered).
 
     Excludes #0 placeholder tasks (NOT LIKE '%#0') and archived tasks.
+    Uses prefix '<pid>#' (v1.3 R13) so XN3RJ-1 doesn't match XN3RJ-10.
     Archived proposals (e.g. XN3RJ-PROP#prop1) should not block delivered writeback.
     """
     conn = _connect()
@@ -270,7 +273,7 @@ def requirements_all_done(platform_id: str) -> bool:
             "SELECT status FROM tasks WHERE idempotency_key LIKE ? || '%' "
             "AND idempotency_key NOT LIKE '%#0' "
             "AND status != 'archived'",
-            (platform_id,)
+            (f"{platform_id}#",)
         ).fetchall()
         if not rows:
             return False
