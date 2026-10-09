@@ -89,6 +89,7 @@ def log_event(
     record: dict[str, Any] = {
         "ts": time.time(),
         "kind": kind,
+        "pid": os.getpid(),
     }
     if duration_ms is not None:
         record["duration_ms"] = round(duration_ms, 1)

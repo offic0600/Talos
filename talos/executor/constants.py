@@ -139,6 +139,7 @@ def log_event(
     record: dict[str, Any] = {
         "ts": time.time(),
         "kind": kind,
+        "pid": os.getpid(),
     }
     if task_id is not None:
         record["task_id"] = task_id
