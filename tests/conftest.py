@@ -38,6 +38,107 @@ sys.path.insert(0, str(TALOS_ROOT))
 
 from tests.fixtures import make_test_db, insert_task, insert_run
 
+# Pre-import executor constants so that _isolate_paths can monkeypatch
+# the module globals without triggering a fresh import (which would
+# call _resolve_kanban_db and potentially sys.exit if the env is not
+# yet set up).  At this point HERMES_KANBAN_DB should be set via
+# talos.env or the test runner.
+try:
+    import talos.executor.constants as _exec_const  # noqa: F401
+except SystemExit:
+    pass  # HERMES_KANBAN_DB not set — executor tests will skip anyway
+
+
+# ── Global log isolation (autouse) ───────────────────────────────────────
+# Every test gets HERMES_HOME and TALOS_HOME pointed at a tmp_path.
+# Scheduler and executor constants that already computed paths at import
+# time are monkeypatched to the tmp_path equivalents.
+
+_REAL_HERMES = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
+_REAL_TALOS = _REAL_HERMES / "talos"
+_REAL_SCHEDULER_LOG = _REAL_TALOS / "scheduler.jsonl"
+_REAL_EXECUTOR_LOG = _REAL_TALOS / "executor.jsonl"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paths(tmp_path, monkeypatch):
+    """Redirect all log/decision paths to tmp_path so tests never touch
+    real ~/.hermes/talos/{scheduler,executor}.jsonl."""
+    # Set env vars so any code that reads them at call-time gets tmp_path
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALOS_HOME", str(tmp_path / "talos"))
+
+    # Ensure HERMES_KANBAN_DB is preserved — _isolate_paths must not
+    # remove it.  (It is set by the test runner / talos.env and needed
+    # by executor constants at import time.)
+    if not os.environ.get("HERMES_KANBAN_DB"):
+        # Fall back to the real kanban DB path for tests that need it.
+        real_db = _REAL_HERMES / "kanban" / "kanban.db"
+        if real_db.exists():
+            monkeypatch.setenv("HERMES_KANBAN_DB", str(real_db))
+
+    fake_talos = tmp_path / "talos"
+    fake_talos.mkdir(parents=True, exist_ok=True)
+
+    # Monkeypatch scheduler constants (paths computed at import time).
+    # Use sys.modules to avoid triggering a fresh import chain.
+    import talos.scheduler.constants as sched_const
+    monkeypatch.setattr(sched_const, "TALOS_HOME", fake_talos)
+    monkeypatch.setattr(sched_const, "SCHEDULER_LOG", fake_talos / "scheduler.jsonl")
+    monkeypatch.setattr(sched_const, "DECISIONS_DIR", fake_talos / "scheduler" / "decisions")
+
+    # Monkeypatch executor constants (paths computed at import time).
+    # Guard against the module not being importable in this context
+    # (e.g. HERMES_KANBAN_DB missing → SystemExit).
+    exec_mod = sys.modules.get("talos.executor.constants")
+    if exec_mod is not None:
+        monkeypatch.setattr(exec_mod, "TALOS_HOME", fake_talos)
+        monkeypatch.setattr(exec_mod, "EXECUTOR_LOG", fake_talos / "executor.jsonl")
+        monkeypatch.setattr(exec_mod, "TASKS_ROOT", fake_talos / "tasks")
+        monkeypatch.setattr(exec_mod, "ARCHIVE_ROOT", fake_talos / "archived")
+
+
+def _snapshot_real_logs():
+    """Return {path: (size, mtime)} for real log files that exist."""
+    snap = {}
+    for p in (_REAL_SCHEDULER_LOG, _REAL_EXECUTOR_LOG):
+        try:
+            st = p.stat()
+            snap[str(p)] = (st.st_size, st.st_mtime)
+        except FileNotFoundError:
+            snap[str(p)] = None
+    return snap
+
+
+@pytest.fixture(autouse=True)
+def _guard_real_logs(request):
+    """Fail test if it writes to real ~/.hermes/talos/scheduler.jsonl.
+
+    Only scheduler.jsonl is guarded by size comparison — the executor
+    process (PID 37542) writes to executor.jsonl concurrently, so a
+    size-based guard on that file would produce false positives.
+    executor.jsonl is protected by _isolate_paths (monkeypatching
+    EXECUTOR_LOG to tmp_path), which is sufficient.
+    """
+    before = _snapshot_real_logs()
+    yield
+    after = _snapshot_real_logs()
+    # Only guard scheduler.jsonl — executor.jsonl is written to by
+    # the real executor process concurrently, causing false positives.
+    sched_before = before.get(str(_REAL_SCHEDULER_LOG))
+    sched_after = after.get(str(_REAL_SCHEDULER_LOG))
+    if sched_before is None and sched_after is not None:
+        pytest.fail(
+            f"Test wrote to real log {_REAL_SCHEDULER_LOG} "
+            f"(file was created during test)"
+        )
+    if sched_before is not None and sched_after is not None:
+        if sched_after[0] > sched_before[0]:
+            pytest.fail(
+                f"Test wrote to real log {_REAL_SCHEDULER_LOG} "
+                f"(size {sched_before[0]} → {sched_after[0]})"
+            )
+
 
 @pytest.fixture
 def conn():
