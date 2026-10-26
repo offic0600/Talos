@@ -9,6 +9,7 @@ Self-check items:
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 
@@ -20,8 +21,31 @@ from talos.scheduler.constants import (
     MODEL_BASE_URL,
     SCHEDULER_LOG,
     SCHEDULER_TICK,
+    TALOS_HOME,
     log_event,
 )
+
+
+def acquire_scheduler_lock(lock_path: "Path | None" = None) -> int | None:
+    """Acquire exclusive flock on .scheduler.lock (design v1.4 §6).
+
+    Uses ``fcntl.flock(LOCK_EX|LOCK_NB)`` — non-blocking.
+    Returns the fd on success (keep it open to hold the lock).
+    Returns None if the lock is already held by another process.
+    """
+    import fcntl
+    from pathlib import Path
+
+    if lock_path is None:
+        lock_path = TALOS_HOME / ".scheduler.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        # Lock held by another process
+        return None
 
 
 def self_check() -> bool:
@@ -104,6 +128,17 @@ def run() -> None:
     args = parser.parse_args()
 
     log_event("self_check", result="start")
+
+    # v1.4 §6: Single-instance lock — hard fail if held by another process
+    _scheduler_lock_fd = acquire_scheduler_lock()
+    if _scheduler_lock_fd is None:
+        lock_path = TALOS_HOME / ".scheduler.lock"
+        print(
+            f"[talos-scheduler] self-check: FAIL — "
+            f"scheduler lock {lock_path} is held by another process"
+        )
+        log_event("self_check", result="fail", reason="lock_held")
+        sys.exit(1)
 
     if not self_check():
         log_event("self_check", result="fail")
