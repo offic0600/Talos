@@ -79,6 +79,43 @@ def _filter_attachments(attachments: list[dict]) -> list[dict]:
     return result
 
 
+def compute_fingerprint(requirement: dict[str, Any]) -> str:
+    """Compute content fingerprint of a requirement (v1.4 §3.3 R17).
+
+    Takes title, description, and attachments (title/url/contentType, sorted
+    by url) to produce canonical JSON, then returns sha256 hex digest.
+
+    Comments, labels, status, updatedAt do NOT participate — so the scheduler's
+    own writeback (which刷新 updatedAt) cannot trigger a replan.
+    """
+    import hashlib
+    import json as _json
+
+    title = requirement.get("title", "")
+    description = requirement.get("description", "")
+
+    # Extract attachment fields, sorted by url
+    attachments = requirement.get("attachments", [])
+    att_list = []
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        att_list.append({
+            "title": att.get("title", ""),
+            "url": att.get("url", ""),
+            "contentType": att.get("contentType", ""),
+        })
+    att_list.sort(key=lambda a: a["url"])
+
+    canonical = _json.dumps({
+        "title": title,
+        "description": description,
+        "attachments": att_list,
+    }, ensure_ascii=False, sort_keys=True)
+
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def extract_bindings(requirement: dict[str, Any], team: str) -> dict[str, str]:
     """Extract binding values from a Flow issue (设计 §3.2).
 

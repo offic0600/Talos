@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -26,7 +25,7 @@ from talos.scheduler.constants import (
     SCHEDULER_TICK,
     log_event,
 )
-from talos.scheduler.envelope import build_envelope, extract_bindings
+from talos.scheduler.envelope import build_envelope, extract_bindings, compute_fingerprint
 from talos.scheduler.flow import SchedulerFlowClient, run_async
 from talos.scheduler.board import (
     board_has_tasks,
@@ -34,6 +33,7 @@ from talos.scheduler.board import (
     get_blocked_tasks,
     get_existing_tasks,
     get_latest_block_event_id,
+    get_latest_fingerprint,
     get_placeholder_task,
     get_roster,
     get_triage_tasks,
@@ -83,19 +83,29 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
             continue
         # I17: skip if board already has tasks or placeholder
         if board_has_tasks(f"{identifier}#"):
-            # §3.3 恢复路径: only placeholder #0 exists (no #1+) and
-            # Flow requirement updatedAt is newer than placeholder creation
+            # §3.3 恢复路径 (v1.4 R17): only placeholder #0 exists (no #1+)
+            # Compare content fingerprint, not updatedAt.
             if not board_has_real_tasks(identifier):
                 placeholder = get_placeholder_task(identifier)
                 if placeholder:
-                    req_updated = req.get("updatedAt", "")
-                    if _is_updated_after(req_updated, placeholder.get("created_at", 0)):
-                        # Archive placeholder, fall through to re-plan
+                    current_fp = compute_fingerprint(req)
+                    stored_fp = get_latest_fingerprint(placeholder["id"])
+                    if stored_fp is None:
+                        # Old placeholder without fingerprint → write it, don't replan
+                        _comment_task(placeholder["id"],
+                                      f"[调度器] 需求指纹 {current_fp}")
+                        log_event("fingerprint_written", platform_id=identifier)
+                        _replay_writebacks(client, identifier)
+                        continue
+                    elif stored_fp != current_fp:
+                        # Content changed → archive placeholder, re-plan
                         _archive_task(placeholder["id"])
                         log_event("replan", platform_id=identifier,
-                                  reason="requirement updated after placeholder")
+                                  reason="requirement fingerprint changed")
                         # Fall through to plan_requirement below
                     else:
+                        # Same fingerprint → skip (scheduler's own writeback
+                        # no longer triggers replan)
                         _replay_writebacks(client, identifier)
                         continue
                 else:
@@ -645,24 +655,6 @@ def _parse_json_response(content: str) -> dict:
     return json.loads(content)
 
 
-def _is_updated_after(updated_at_str: str, created_at_epoch: int) -> bool:
-    """Check if Flow requirement's updatedAt is newer than placeholder's created_at.
-
-    updated_at_str: ISO 8601 string from Flow (e.g. "2026-09-30T12:00:00Z")
-    created_at_epoch: Unix epoch int from kanban DB
-    """
-    if not updated_at_str or not created_at_epoch:
-        return False
-    try:
-        # Parse ISO 8601 — handle trailing Z and fractional seconds
-        ts = updated_at_str.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(ts)
-        updated_epoch = int(dt.timestamp())
-        return updated_epoch > created_at_epoch
-    except (ValueError, TypeError):
-        return False
-
-
 def _save_decision(platform_id: str, content: str) -> None:
     """Save decision audit trail (§9)."""
     DECISIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -766,7 +758,11 @@ def _create_placeholder(
     summary: str,
     needed: str,
 ) -> str:
-    """Create a human intervention placeholder task (§3.3). Returns task_id."""
+    """Create a human intervention placeholder task (§3.3). Returns task_id.
+
+    v1.4 R17: After creating the placeholder, compute the content fingerprint
+    and write it as a kanban comment: [调度器] 需求指纹 <hex>
+    """
     from hermes_cli.kanban_db import create_task
 
     binding_block = f"""---talos---
@@ -789,9 +785,15 @@ tenant: {FLOW_TEAM}
             initial_status="blocked",
             created_by=SCHEDULER_AUTHOR,
         )
-        return task_id
     finally:
         conn.close()
+
+    # v1.4 R17: write content fingerprint as a comment on the placeholder
+    fp = compute_fingerprint(requirement)
+    _comment_task(task_id, f"[调度器] 需求指纹 {fp}")
+    log_event("fingerprint_written", platform_id=platform_id)
+
+    return task_id
 
 
 def _topo_sort(tasks: list[dict]) -> list[dict]:

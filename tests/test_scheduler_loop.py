@@ -309,21 +309,31 @@ class TestSchedulerLoopIdempotency:
 
 
 class TestSchedulerLoopReplan:
-    """Test: requirement updated after placeholder → archive and re-plan (§3.3)."""
+    """Test: requirement content changed after placeholder → archive and re-plan (§3.3).
+
+    v1.4 R17: replan is now triggered by content fingerprint change,
+    not updatedAt. This test creates a placeholder WITH a fingerprint
+    comment, then changes the requirement content (adding a repo link).
+    """
 
     def test_updated_requirement_archives_placeholder_and_replans(self, tmp_path):
-        """When requirement.updatedAt is newer than placeholder, archive and re-plan.
+        """When requirement content changes (fingerprint differs), archive and re-plan.
 
-        §3.3 恢复路径: placeholder #0 archived, #1 task created, model called once.
+        §3.3 恢复路径 (v1.4 R17): placeholder #0 archived, #1 task created, model called once.
         """
         db_path = _setup_test_db(tmp_path)
         fake_client = FakeFlowClient()
 
-        # First: create a placeholder manually (simulating prior human decision)
+        # Original requirement (no repo → would be human)
+        req_original = _make_requirement("XN3RJ-75757", "需求D", repo_url=None)
+        from talos.scheduler.envelope import compute_fingerprint
+        fp_original = compute_fingerprint(req_original)
+
+        # First: create a placeholder WITH fingerprint comment
+        old_time = int(time.time()) - 3600  # 1 hour ago
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         conn.executescript(SCHEMA_SQL)
-        old_time = int(time.time()) - 3600  # 1 hour ago
         conn.execute(
             "INSERT INTO tasks (id, title, body, status, assignee, idempotency_key, created_by, "
             "created_at, workspace_kind, priority, consecutive_failures) "
@@ -332,18 +342,21 @@ class TestSchedulerLoopReplan:
              "blocked", None, "XN3RJ-75757#0", "talos-scheduler",
              old_time, "scratch", 0, 0)
         )
+        # Add fingerprint comment on the placeholder
+        from hermes_cli.kanban_db import add_comment
+        add_comment(conn, "t-old-1", "talos-scheduler",
+                    f"[调度器] 需求指纹 {fp_original}")
         conn.commit()
         conn.close()
 
-        # Now the requirement is updated (newer updatedAt — must be after old_time)
-        from datetime import datetime, timezone
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Now the requirement has a repo link (content changed → fingerprint differs)
+        repo_url = "https://gitlab.example.com/team/a.git"
         fake_client.set_issues([_make_requirement("XN3RJ-75757", "需求D",
-                                                   updated_at=now_str)])
+                                                   repo_url=repo_url)])
 
         decision = _plan_decision("XN3RJ-75757", [
             {"key": "t1", "title": "重新规划任务", "body": "## 目标\nD\n\n## 验收条件\n- d\n",
-             "skill": "talos-code-demo", "bindings": {"repo": "https://gitlab.example.com/team/a.git"},
+             "skill": "talos-code-demo", "bindings": {"repo": repo_url},
              "depends_on": [], "priority": None, "max_retries": 2},
         ])
 

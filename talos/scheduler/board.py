@@ -341,6 +341,21 @@ def is_proposal(task: dict) -> bool:
     return "proposal_of:" in body
 
 
+def get_latest_fingerprint(task_id: str) -> Optional[str]:
+    """Read the latest fingerprint comment from a placeholder task (v1.4 §3.3 R17).
+
+    Looks for comments matching "[调度器] 需求指纹 <hex>".
+    Returns the hex digest of the most recent one, or None if no fingerprint
+    comment exists.
+    """
+    comments = get_task_comments(task_id)
+    prefix = "[调度器] 需求指纹 "
+    for c in reversed(comments):  # most recent first
+        if c.startswith(prefix):
+            return c[len(prefix):].strip()
+    return None
+
+
 def get_latest_block_event_id(task_id: str) -> Optional[int]:
     """Get the latest block event id from task_events (v1.3 §3.6).
 
