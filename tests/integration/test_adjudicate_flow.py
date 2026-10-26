@@ -30,6 +30,14 @@ sys.path.insert(0, str(Path.home() / ".hermes" / "hermes-agent"))
 TALOS_HOME = Path(os.environ.get("TALOS_HOME", str(Path.home() / ".hermes" / "talos")))
 PILOT_REPO = "https://gitlab.example.com/group/project.git"
 
+# Skip all tests in this module if Docker daemon is not available.
+_DOCKER_OK = subprocess.run(
+    ["docker", "info"], capture_output=True, timeout=10
+).returncode == 0
+_skip_no_docker = pytest.mark.skipif(
+    not _DOCKER_OK, reason="Docker daemon not available — required for container simulation"
+)
+
 
 # ── Fixtures ─────────────────────────────────────────────────────
 # conn and make_task are inherited from tests/conftest.py — do NOT
@@ -156,6 +164,7 @@ def _manual_dispatch(conn, tid):
 # ── Tests ────────────────────────────────────────────────────────
 
 
+@_skip_no_docker
 class TestAdjudicateFlowUnmet:
     """Full flow: dispatch → simulate container → collect → adjudicate → finalize."""
 
@@ -193,6 +202,7 @@ class TestAdjudicateFlowUnmet:
         assert len(comments) == 1
 
 
+@_skip_no_docker
 class TestAdjudicateFlowBlocked:
     """result.json status=blocked → error → block_task."""
 
@@ -228,6 +238,7 @@ class TestAdjudicateFlowBlocked:
         assert new_status in ("ready", "blocked")
 
 
+@_skip_no_docker
 class TestAdjudicateFlowArchive:
     """Archive directory contains result.json + inspect.json + verdict.json."""
 

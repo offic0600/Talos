@@ -28,7 +28,16 @@ sys.path.insert(0, str(TALOS_ROOT))
 HERMES_SRC = Path(os.environ.get("HERMES_AGENT_SRC", str(Path.home() / ".hermes" / "hermes-agent")))
 sys.path.insert(0, str(HERMES_SRC))
 
+# Skip if Docker daemon is not available.
+_DOCKER_OK = subprocess.run(
+    ["docker", "info"], capture_output=True, timeout=10
+).returncode == 0
+_skip_no_docker = pytest.mark.skipif(
+    not _DOCKER_OK, reason="Docker daemon not available — required for container simulation"
+)
 
+
+@_skip_no_docker
 def test_collect_preexisting_out_dir():
     """collect() must write result.json to out_dir/ not out_dir/out/ when
     out_dir already exists."""
