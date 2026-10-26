@@ -89,14 +89,14 @@ def extract_bindings(requirement: dict[str, Any], team: str) -> dict[str, str]:
     """
     bindings: dict[str, str] = {}
 
-    # repo ← attachments with title=「仓库」
+    # repo ← attachments with contentType=text/uri-list, title=「仓库」
     # list_issues returns contentType="text/uri-list"; get_issue returns contentType=null.
-    # Match on title (reliable in both APIs) rather than contentType.
+    # Attachments must come from list_issues (design v1.4 §3.2/R19).
     repo_urls: set[str] = set()
     for att in requirement.get("attachments", []):
         if not isinstance(att, dict):
             continue
-        if att.get("title") == "仓库":
+        if att.get("contentType") == "text/uri-list" and att.get("title") == "仓库":
             url = att.get("url", "")
             if url:
                 repo_urls.add(url)

@@ -162,10 +162,12 @@ def plan_requirement(
     """Plan one requirement (设计 §3.2). Returns 'plan' | 'human'."""
     identifier = requirement.get("identifier", "")
 
-    # list_issues doesn't return 'url'; fetch full issue to get platform_url
-    if "url" not in requirement or not requirement.get("url"):
+    # list_issues doesn't return 'url'; fetch full issue to get platform_url.
+    # R19 (v1.4 §3.2): only take 'url' from get_issue, don't replace attachments
+    # (get_issue returns contentType=null, which breaks repo identification).
+    if not requirement.get("url"):
         full_issue = run_async(client.get_issue_full(identifier))
-        requirement = {**requirement, **full_issue}
+        requirement["url"] = full_issue.get("url", "")
 
     bindings = extract_bindings(requirement, FLOW_TEAM)
     existing = get_existing_tasks(identifier)
