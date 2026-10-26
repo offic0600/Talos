@@ -41,6 +41,13 @@ python -m talos.executor.main
 
 ## Testing
 
+Tests require two environment variables:
+
+- `TALOS_TEST_DB=1` — enables test mode (uses temporary databases only)
+- `HERMES_AGENT_DIR` — path to the hermes-agent checkout (provides `hermes_cli`)
+
 ```bash
-python -m pytest tests/ -v
+export TALOS_TEST_DB=1
+export HERMES_AGENT_DIR="$HOME/.hermes/hermes-agent"
+pytest tests/ -v
 ```

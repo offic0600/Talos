@@ -36,6 +36,20 @@ if not _TEST_DB:
 TALOS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TALOS_ROOT))
 
+# Ensure hermes-agent is importable (hermes_cli, hermes_constants, …).
+# The path must be provided via HERMES_AGENT_DIR so the repo never
+# hard-codes a machine-specific path.
+_hermes_dir = os.environ.get("HERMES_AGENT_DIR")
+if not _hermes_dir:
+    pytest.exit(
+        "HERMES_AGENT_DIR is not set — tests need the hermes-agent checkout\n"
+        "to import hermes_cli. Set it before running pytest, e.g.:\n\n"
+        '  export HERMES_AGENT_DIR="$HOME/.hermes/hermes-agent"\n'
+        "  pytest tests/",
+        returncode=2,
+    )
+sys.path.insert(0, str(Path(_hermes_dir).resolve()))  # type: ignore[arg-type]
+
 from tests.fixtures import make_test_db, insert_task, insert_run
 
 # Pre-import executor constants so that _isolate_paths can monkeypatch
