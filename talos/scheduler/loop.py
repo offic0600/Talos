@@ -57,6 +57,10 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
     if client is None:
         client = SchedulerFlowClient()
 
+    # v1.4 R18: clear per-tick issue cache so human edits are visible
+    if hasattr(client, "clear_tick_cache"):
+        client.clear_tick_cache()
+
     planned = 0
     human = 0
     writebacks_pending = 0

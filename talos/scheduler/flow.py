@@ -29,8 +29,9 @@ class SchedulerFlowClient(FlowClient):
     def __init__(self, server_url: Optional[str] = None):
         super().__init__(server_url)
         # v1.1 R3: process-local cache for identifier → internal id mapping
+        # v1.4 R18: only id mapping persists across ticks; issue content is per-tick
         self._id_cache: dict[str, str] = {}
-        self._issue_cache: dict[str, dict] = {}
+        self._issue_cache: dict[str, dict] = {}  # per-tick only, cleared by clear_tick_cache
 
     async def _resolve_internal_id(self, identifier: str) -> str:
         """Resolve a Flow identifier (XN3RJ-75758) to internal id (issue_75758).
@@ -55,13 +56,15 @@ class SchedulerFlowClient(FlowClient):
             raise RuntimeError(f"Flow get_issue returned no id for {identifier}")
 
         self._id_cache[identifier] = internal_id
-        self._issue_cache[identifier] = data  # cache full issue dict
+        # v1.4 R18: don't cache full issue dict in _resolve_internal_id;
+        # issue content is per-tick only (cleared by clear_tick_cache)
         return internal_id
 
     async def get_issue_full(self, identifier: str) -> dict:
         """Get full issue dict (with url field) by identifier.
 
-        Uses process-local cache. On cache miss, calls get_issue.
+        v1.4 R18: uses per-tick cache only. Cleared at tick start by
+        clear_tick_cache() so human edits are visible without restart.
         list_issues does not return 'url' field; this method does.
         """
         if identifier in self._issue_cache:
@@ -72,6 +75,14 @@ class SchedulerFlowClient(FlowClient):
         if "id" in data:
             self._id_cache[identifier] = data["id"]
         return data
+
+    def clear_tick_cache(self) -> None:
+        """Clear per-tick issue cache (call at the start of each tick).
+
+        v1.4 R18: identifier→internal_id mapping persists across ticks;
+        full issue content is re-fetched each tick.
+        """
+        self._issue_cache.clear()
 
     async def save_comment(self, identifier: str, body: str) -> dict:
         """Write a comment on a Flow issue (§5 writeback).
