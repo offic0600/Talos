@@ -147,7 +147,7 @@ def _build_context_md(task: Any, decl: Declaration) -> str:
     return "\n".join(parts)
 
 
-def _generate_container_config(tdir: Path, task: Any) -> Path:
+def _generate_container_config(tdir: Path, task: Any, decl: Any = None) -> Path:
     """Generate a managed config.yaml for the worker container (v2.3 §18.2 #1).
 
     Reads ``deploy/container-config.template.yaml`` from the Talos repo and
@@ -159,6 +159,8 @@ def _generate_container_config(tdir: Path, task: Any) -> Path:
       - Sets dialog_policy: auto_accept
       - Contains model/provider config (no secrets — key_env is an env var *name*)
       - Contains NO host API keys or secrets (those are injected via env vars)
+      - E5: If decl declares credentials: platform, injects mcp_servers.flow
+        so the worker can call Flow MCP tools (create_attachment etc.)
 
     Returns the path to the generated config file.
 
@@ -205,6 +207,35 @@ def _generate_container_config(tdir: Path, task: Any) -> Path:
     rendered = template
     for var, val in substitutions.items():
         rendered = rendered.replace(f"${{{var}}}", val)
+
+    # E5: Inject mcp_servers.flow if the task declares credentials: platform.
+    # The Flow MCP server URL comes from TALOS_FLOW_MCP_URL env var
+    # (default: https://aidp-test.haier.net/mcp). auth: oauth tells hermes to
+    # read the OAuth token from the mounted mcp-tokens directory.
+    flow_url = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp-test.haier.net/mcp")
+    has_platform_cred = False
+    if decl is not None:
+        for cred in getattr(decl, "credentials", []):
+            if getattr(cred, "kind", "") == "platform":
+                has_platform_cred = True
+                break
+    if has_platform_cred:
+        flow_section = (
+            "\nmcp_servers:\n"
+            f"  flow:\n"
+            f"    url: {flow_url}\n"
+            f"    auth: oauth\n"
+        )
+        rendered = rendered.replace(
+            "# TALOS_MCP_FLOW_SECTION_PLACEHOLDER",
+            flow_section.rstrip("\n"),
+        )
+    else:
+        # Remove the placeholder line — no Flow MCP for this task
+        rendered = rendered.replace(
+            "# TALOS_MCP_FLOW_SECTION_PLACEHOLDER\n",
+            "",
+        )
 
     config_path.write_text(rendered, encoding="utf-8")
     return config_path
@@ -519,7 +550,8 @@ def make_spawn_fn():
 
         # Generate managed container config.yaml (v2.3 §18.2 #1)
         # Enables talos-plugins, auto-accept, no host secrets
-        _generate_container_config(tdir, task)
+        # E5: Pass decl so mcp_servers.flow is injected for platform-credentialed tasks
+        _generate_container_config(tdir, task, decl)
 
         # Build docker command
         cmd = _build_docker_command(task, decl, tdir, creds, repo_url)

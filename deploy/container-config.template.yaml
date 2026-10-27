@@ -46,3 +46,10 @@ toolsets:
 
 kanban:
   dispatch_in_gateway: false
+
+# E5: Flow MCP server — only rendered when the task declares credentials: platform.
+# OAuth token is read from /tmp/hermes-worker-home/mcp-tokens/ (mounted, stripped of
+# refresh_token per I6). No secrets in config.yaml — auth: oauth means hermes reads
+# the token from the mcp-tokens directory at runtime.
+# See: https://hermes-agent.nousresearch.com/docs/zh-Hans/guides/manage-hermes-cloud-with-mcp
+# TALOS_MCP_FLOW_SECTION_PLACEHOLDER
