@@ -88,9 +88,14 @@ mcp_servers:
         out_dir.mkdir()
 
         # Build and run the docker command — mirror executor's actual mounts
-        cmd = [
+        # Step 1: 'hermes mcp list' verifies the flow server is configured + enabled
+        # Step 2: 'hermes mcp test flow' verifies actual connection + tool discovery
+        #         (requires rw mount of mcp-tokens for meta file — the real executor
+        #          uses ro mount, but the MCP client caches meta in memory at runtime;
+        #          mcp test is a diagnostic that writes meta, so we mount rw for this test)
+        list_cmd = [
             "docker", "run", "--rm",
-            "--name", "e5-flow-test",
+            "--name", "e5-flow-list",
             "--init",
             "-v", f"{config_file}:{CONTAINER_HH}/config.yaml:ro",
             "-v", f"{mcp_tokens_dir}:{CONTAINER_HH}/mcp-tokens:ro",
@@ -101,22 +106,52 @@ mcp_servers:
             "mcp", "list",
         ]
 
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=60,
+        test_cmd = [
+            "docker", "run", "--rm",
+            "--name", "e5-flow-test",
+            "--init",
+            "-v", f"{config_file}:{CONTAINER_HH}/config.yaml:ro",
+            "-v", f"{mcp_tokens_dir}:{CONTAINER_HH}/mcp-tokens:rw",
+            "-v", f"{out_dir}:/task/out:rw",
+            "-e", f"HERMES_HOME={CONTAINER_HH}",
+            "--entrypoint", "/opt/hermes/.venv/bin/hermes",
+            _WORKER_IMAGE,
+            "mcp", "test", "flow",
+        ]
+
+        # Step 1: list — verify enabled
+        list_result = subprocess.run(
+            list_cmd, capture_output=True, text=True, timeout=60,
+        )
+        list_output = (list_result.stdout + list_result.stderr).lower()
+        print(f"LIST STDOUT: {list_result.stdout[:2000]}")
+        print(f"LIST STDERR: {list_result.stderr[:2000]}")
+
+        assert "flow" in list_output and "enabled" in list_output, (
+            f"Flow MCP must be listed as 'enabled'.\n"
+            f"STDOUT: {list_result.stdout[:500]}\n"
+            f"STDERR: {list_result.stderr[:500]}"
         )
 
-        combined = result.stdout + result.stderr
-        print(f"STDOUT: {result.stdout[:2000]}")
-        print(f"STDERR: {result.stderr[:2000]}")
-        print(f"EXIT CODE: {result.returncode}")
+        # Step 2: test — verify connected + create_attachment tool
+        test_result = subprocess.run(
+            test_cmd, capture_output=True, text=True, timeout=60,
+        )
+        combined = test_result.stdout + test_result.stderr
+        print(f"TEST STDOUT: {test_result.stdout[:2000]}")
+        print(f"TEST STDERR: {test_result.stderr[:2000]}")
+        print(f"TEST EXIT CODE: {test_result.returncode}")
 
-        # Assertions:
-        # 1. "flow" appears in the output as a connected server
-        assert "flow" in combined.lower(), (
-            f"Flow MCP server not found in output.\n"
-            f"STDOUT: {result.stdout[:500]}\n"
-            f"STDERR: {result.stderr[:500]}"
+        # 1. Flow server is connected (not just "enabled" — must say "Connected")
+        assert "connected" in combined.lower(), (
+            f"Flow MCP must show as 'Connected', not just 'enabled'.\n"
+            f"STDOUT: {test_result.stdout[:500]}\n"
+            f"STDERR: {test_result.stderr[:500]}"
+        )
+
+        # 2. create_attachment tool must be listed in the discovered tools
+        assert "create_attachment" in combined.lower(), (
+            f"create_attachment tool not found in discovered tools.\n"
+            f"STDOUT: {test_result.stdout[:1000]}\n"
+            f"STDERR: {test_result.stderr[:500]}"
         )
