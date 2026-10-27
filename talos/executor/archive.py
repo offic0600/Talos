@@ -95,6 +95,14 @@ def _redact_sqlite(src: Path, dest: Path, tokens: list[str]) -> None:
                     text_cols.append(col_name)
             if not text_cols:
                 continue
+            # Skip tables without rowid (WITHOUT ROWID, FTS virtual tables, etc.)
+            try:
+                cursor.execute(f"SELECT rowid, {', '.join(text_cols)} FROM '{table}' LIMIT 1")
+            except sqlite3.OperationalError as e:
+                if "rowid" in str(e).lower():
+                    # This table has no rowid (e.g. WITHOUT ROWID, FTS config) — skip it
+                    continue
+                raise
             cursor.execute(f"SELECT rowid, {', '.join(text_cols)} FROM '{table}'")
             rows = cursor.fetchall()
             for row in rows:
