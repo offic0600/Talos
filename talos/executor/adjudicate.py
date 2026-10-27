@@ -422,16 +422,18 @@ def check_deliverables(
                 defects.append(f"[裁决器] 无法核对平台附件：{e}（不代表执行环境有问题）")
                 continue
 
-            # E4: Match by file name — check both title and filename fields
-            # (Flow attachment structure uses title; some uploads may have filename)
+            # E4: Match by title only (Flow attachments have {id, title, url}, no filename field)
             matched_att = None
             for att in attachments:
-                if att.get("title") == file_name or att.get("filename") == file_name:
+                if att.get("title") == file_name:
                     matched_att = att
                     break
 
             if not matched_att:
-                problems.append(f"[裁决器] 平台附件未找到: {file_name}")
+                actual_titles = [att.get("title", "<?>") for att in attachments]
+                problems.append(
+                    f"[裁决器] 平台附件未找到: {file_name}（Flow 上实际附件标题: {actual_titles}）"
+                )
             else:
                 # E4 verified: record the artifact so E6 can list it in the summary
                 verified_artifacts_list.append({
