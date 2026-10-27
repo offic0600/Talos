@@ -159,7 +159,7 @@ class TestAdjudicatePass:
 
         with patch("talos.executor.adjudicate._gitlab_branch_sha", return_value="abc123"), \
              patch("talos.executor.adjudicate._check_ci") as mock_ci:
-            mock_ci.return_value = ([], [])  # no problems, no defects
+            mock_ci.return_value = ([], [], [])  # no problems, no defects, no verified artifacts
             verdict = adjudicate("t_test", 1, bundle, decl)
 
         assert verdict.status == "pass"
@@ -204,7 +204,7 @@ class TestAdjudicateDegraded:
 
         with patch("talos.executor.adjudicate._gitlab_branch_sha", return_value="abc123"), \
              patch("talos.executor.adjudicate._check_ci") as mock_ci:
-            mock_ci.return_value = ([], ["流水线超时: 900s 内未出终态 branch=talos/t_test"])
+            mock_ci.return_value = ([], ["流水线超时: 900s 内未出终态 branch=talos/t_test"], [])
             verdict = adjudicate("t_test", 1, bundle, decl)
 
         assert verdict.status == "degraded"
@@ -409,7 +409,7 @@ class TestAdjudicateUnmet:
 
         with patch("talos.executor.adjudicate._gitlab_branch_sha", return_value="abc123"), \
              patch("talos.executor.adjudicate._check_ci") as mock_ci:
-            mock_ci.return_value = (["流水线 failed: #42 branch=talos/t_test"], [])
+            mock_ci.return_value = (["流水线 failed: #42 branch=talos/t_test"], [], [])
             verdict = adjudicate("t_test", 1, bundle, decl)
 
         assert verdict.status == "unmet"
@@ -896,7 +896,7 @@ class TestCheckCiFileDetection:
              patch("talos.executor.adjudicate._gitlab_pipelines") as mock_pipelines, \
              patch("talos.executor.adjudicate._gitlab_branch_sha", return_value="abc123"):
             t0 = _time.time()
-            problems, defects = _check_ci(decl, bundle)
+            problems, defects, _ = _check_ci(decl, bundle)
             elapsed = _time.time() - t0
 
         assert len(defects) == 1
@@ -947,7 +947,7 @@ class TestCheckCiPipelineAppearWindow:
              patch("talos.executor.adjudicate._gitlab_pipelines", side_effect=mock_pipelines), \
              patch("talos.executor.adjudicate._gitlab_branch_sha", return_value="abc123"), \
              patch("talos.executor.adjudicate.time.sleep") as mock_sleep:
-            problems, defects = _check_ci(decl, bundle)
+            problems, defects, _ = _check_ci(decl, bundle)
 
         assert len(defects) == 0, f"Expected no defects, got {defects}"
         assert len(problems) == 0, f"Expected no problems, got {problems}"

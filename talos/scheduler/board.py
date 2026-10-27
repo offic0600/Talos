@@ -208,6 +208,7 @@ def get_existing_tasks(platform_id: str) -> list[dict]:
                 "title": row["title"],
                 "status": row["status"],
                 "skill": row["skills"] if row["skills"] else "",
+                "idempotency_key": row["idempotency_key"] if row["idempotency_key"] else "",
             })
         return result
     finally:

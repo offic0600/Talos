@@ -25,6 +25,7 @@ from talos.executor.adjudicate import Verdict
 from talos.executor.constants import (
     DEFAULT_FAILURE_LIMIT,
     EXECUTOR_AUTHOR,
+    format_artifacts_block,
     log_event,
 )
 
@@ -277,17 +278,9 @@ def finalize(
         # → done
         # E6: Append verified artifacts to summary for child task context
         summary_text = verdict.summary[:2000]
-        if verdict.artifacts:
-            art_lines = []
-            for art in verdict.artifacts:
-                if isinstance(art, dict) and art.get("kind") == "git_branch":
-                    art_lines.append(
-                        f"分支: {art.get('repo', '')}/-/tree/{art.get('branch', '')}"
-                    )
-                elif isinstance(art, dict) and art.get("kind") == "platform_attachment":
-                    art_lines.append(f"附件: {art.get('name', art.get('path', ''))}")
-            if art_lines:
-                summary_text = f"{summary_text}\n\n已验证制品：\n" + "\n".join(art_lines)
+        block = format_artifacts_block(verdict.artifacts)
+        if block:
+            summary_text = f"{summary_text}{block}"
         try:
             kernel_ok = kb.complete_task(
                 conn, task_id,
@@ -308,17 +301,9 @@ def finalize(
         metadata["degraded_checks"] = verdict.defects
         # E6: Append verified artifacts to degraded summary too
         degraded_summary = f"⚠️ 降级放行: {'; '.join(verdict.defects[:3])}\n\n{verdict.summary[:1500]}"
-        if verdict.artifacts:
-            art_lines = []
-            for art in verdict.artifacts:
-                if isinstance(art, dict) and art.get("kind") == "git_branch":
-                    art_lines.append(
-                        f"分支: {art.get('repo', '')}/-/tree/{art.get('branch', '')}"
-                    )
-                elif isinstance(art, dict) and art.get("kind") == "platform_attachment":
-                    art_lines.append(f"附件: {art.get('name', art.get('path', ''))}")
-            if art_lines:
-                degraded_summary = f"{degraded_summary}\n\n已验证制品：\n" + "\n".join(art_lines)
+        block = format_artifacts_block(verdict.artifacts)
+        if block:
+            degraded_summary = f"{degraded_summary}{block}"
         try:
             kernel_ok = kb.complete_task(
                 conn, task_id,

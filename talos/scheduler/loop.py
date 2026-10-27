@@ -964,45 +964,71 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
                      platform_id=platform_id, error=str(e), replay=True)
 
 
-def _read_artifacts_from_archive(task_id: str) -> list[dict]:
-    """Read artifacts from the archived verdict.json for a task.
+def _read_artifacts_from_summary(summary: str) -> list[dict]:
+    """Parse the '已验证制品：' block from a task run summary.
 
-    Looks in ~/.hermes/talos/archived/<task_id>/<run_id>/verdict.json
-    for the latest run's verdict and extracts:
-    - verdict.artifacts (git_branch, platform_attachment)
-    - verdict.self_reported_artifacts (file paths for doc tasks)
+    E6 (finalize.py) appends this block using format_artifacts_block():
+        已验证制品：
+        分支: <repo>/-/tree/<branch>
+        流水线: <web_url>
+        附件: <title>（<id>）
+
+    Returns a list of artifact dicts with kind/name/title/repo/branch/web_url/id.
+    Returns empty list if the block is missing or empty.
     """
-    import json
-    archive_base = Path(os.environ.get("TALOS_HOME", os.path.expanduser("~/.hermes/talos"))) / "archived" / task_id
-    if not archive_base.exists():
+    if not summary or "已验证制品" not in summary:
         return []
 
-    # Find the latest run directory
-    run_dirs = sorted([d for d in archive_base.iterdir() if d.is_dir()], key=lambda p: int(p.name) if p.name.isdigit() else 0)
-    if not run_dirs:
+    artifacts = []
+    parts = summary.split("已验证制品：", 1)
+    if len(parts) < 2:
         return []
 
-    verdict_path = run_dirs[-1] / "verdict.json"
-    if not verdict_path.exists():
-        return []
-
-    try:
-        with open(verdict_path) as f:
-            v = json.load(f)
-        artifacts = list(v.get("artifacts", []))
-        # Also include self_reported_artifacts (file kind for doc tasks)
-        for art in v.get("self_reported_artifacts", []):
-            if art.get("kind") == "file" and art not in artifacts:
-                artifacts.append(art)
-        return artifacts
-    except Exception as e:
-        log_event("error", msg=f"_read_artifacts_from_archive failed for {task_id}: {e}")
-        return []
+    block = parts[1].strip()
+    for line in block.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("分支:"):
+            url = line[len("分支:"):].strip()
+            if "/-/tree/" in url:
+                repo, branch = url.rsplit("/-/tree/", 1)
+                artifacts.append({
+                    "kind": "git_branch",
+                    "repo": repo,
+                    "branch": branch,
+                })
+        elif line.startswith("流水线:"):
+            url = line[len("流水线:"):].strip()
+            artifacts.append({
+                "kind": "pipeline",
+                "web_url": url,
+            })
+        elif line.startswith("附件:"):
+            rest = line[len("附件:"):].strip()
+            # Format: title（id） or just title
+            title = rest
+            aid = ""
+            if rest.endswith("）") and "（" in rest:
+                idx = rest.rfind("（")
+                title = rest[:idx]
+                aid = rest[idx + 1:-1]  # between （ and ）
+            artifacts.append({
+                "kind": "platform_attachment",
+                "title": title,
+                "name": title,
+                "id": aid,
+            })
+    return artifacts
 
 
 def _check_delivered(client: SchedulerFlowClient) -> None:
-    # Query all unique platform_ids from idempotency_key patterns
-    from talos.scheduler.board import _connect
+    """Check if any requirements are all-done and need delivered writeback.
+
+    Reads artifacts from task_runs.summary (E6 writes '已验证制品：' block).
+    Does NOT read executor archive directories.
+    """
+    from talos.scheduler.board import _connect, get_existing_tasks
     try:
         conn = _connect()
         rows = conn.execute(
@@ -1016,20 +1042,45 @@ def _check_delivered(client: SchedulerFlowClient) -> None:
         for row in rows:
             pid = row["pid"]
             if pid and requirements_all_done(pid):
-                # Get the first task for writeback marker
-                from talos.scheduler.board import get_existing_tasks
                 tasks = get_existing_tasks(pid)
                 if tasks:
-                    # Try each task until we find one with artifacts
-                    # (proposal tasks t_*_prop won't have verdict.json)
-                    artifacts = []
-                    task_id = tasks[0]["task_id"]
+                    # Collect artifacts from ALL non-archived, non-#0 tasks' summaries
+                    # (same scope as requirements_all_done: excludes archived and #0)
+                    all_artifacts = []
+                    missing = []
                     for t in tasks:
-                        arts = _read_artifacts_from_archive(t["task_id"])
-                        if arts:
-                            artifacts = arts
-                            task_id = t["task_id"]
-                            break
-                    writeback_delivered(client, pid, task_id, artifacts)
+                        if t["status"] == "archived":
+                            continue
+                        # Skip #0 placeholder tasks (same scope as requirements_all_done)
+                        idem = t.get("idempotency_key", "")
+                        if idem and idem.endswith("#0"):
+                            continue
+                        # Read the latest run summary for this task
+                        tconn = _connect()
+                        r = tconn.execute(
+                            "SELECT summary FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                            (t["task_id"],)
+                        ).fetchone()
+                        tconn.close()
+                        if r and r["summary"]:
+                            arts = _read_artifacts_from_summary(r["summary"])
+                            if arts:
+                                all_artifacts.extend(arts)
+                            else:
+                                missing.append(t["task_id"])
+                        else:
+                            missing.append(t["task_id"])
+
+                    if missing:
+                        log_event(
+                            "error",
+                            msg=f"writeback_delivered: tasks with no artifacts in summary: {missing}, "
+                                f"skipping comment (will retry next tick)",
+                            platform_id=pid,
+                        )
+                        continue
+
+                    task_id = tasks[0]["task_id"]
+                    writeback_delivered(client, pid, task_id, all_artifacts)
     except Exception as e:
         log_event("error", msg=f"_check_delivered failed: {e}")

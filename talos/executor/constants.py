@@ -201,3 +201,46 @@ def parse_container_name(name: str) -> Optional[tuple[str, int]]:
     if not task_id:
         return None
     return task_id, run_id
+
+
+# ── Verified artifacts format (shared by E6 finalize and scheduler writeback) ─
+
+ARTIFACT_MARKER = "已验证制品："
+
+
+def format_artifact_line(art: dict) -> str:
+    """Format a single verified artifact as one line for the summary block.
+
+    Formats:
+      git_branch      → 分支: <repo>/-/tree/<branch>
+      pipeline        → 流水线: <web_url>
+      platform_attachment → 附件: <title>（<id>）
+    """
+    kind = art.get("kind", "")
+    if kind == "git_branch":
+        repo = art.get("repo", "")
+        branch = art.get("branch", "")
+        return f"分支: {repo}/-/tree/{branch}"
+    elif kind == "pipeline":
+        web_url = art.get("web_url", "")
+        return f"流水线: {web_url}"
+    elif kind == "platform_attachment":
+        title = art.get("title", art.get("name", ""))
+        aid = art.get("id", "")
+        if aid:
+            return f"附件: {title}（{aid}）"
+        return f"附件: {title}"
+    return ""
+
+
+def format_artifacts_block(artifacts: list[dict]) -> str:
+    """Format the full '已验证制品：' block for appending to a summary.
+
+    Returns empty string if no artifacts produce a line.
+    """
+    lines = [format_artifact_line(a) for a in artifacts if isinstance(a, dict)]
+    lines = [ln for ln in lines if ln]
+    if not lines:
+        return ""
+    return f"\n\n{ARTIFACT_MARKER}\n" + "\n".join(lines)
+

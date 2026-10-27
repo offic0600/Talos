@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from pathlib import Path
 from typing import Any, Optional
 
 from talos.scheduler.constants import (
@@ -241,7 +240,7 @@ def writeback_delivered(
 ) -> bool:
     """Write delivered comment to Flow (§5).
 
-    artifacts must be non-empty — read from verdict.json in the archive.
+    artifacts must be non-empty — read from task_runs.summary (E6 block).
     If artifacts is empty, log error and return False (don't write "无制品").
     """
     if has_writeback_marker(task_id, "delivered", platform_id):
@@ -253,15 +252,10 @@ def writeback_delivered(
             repo = art.get("repo", "")
             branch = art.get("branch", "")
             parts.append(f"分支: {repo}/-/tree/{branch}")
+        elif art.get("kind") == "pipeline":
+            parts.append(f"流水线: {art.get('web_url', '')}")
         elif art.get("kind") == "platform_attachment":
-            parts.append(f"附件: {art.get('title', art.get('filename', ''))}")
-        elif art.get("kind") == "file":
-            # Doc tasks report files; use title if available, else path
-            name = art.get("title", art.get("filename", ""))
-            if not name:
-                path = art.get("path", "")
-                name = Path(path).name if path else "未知文件"
-            parts.append(f"附件: {name}")
+            parts.append(f"附件: {art.get('title', art.get('name', ''))}")
 
     if not parts:
         # No artifacts found — don't write "无制品", log error and skip.

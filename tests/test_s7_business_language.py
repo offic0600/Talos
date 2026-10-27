@@ -11,6 +11,7 @@ Rules:
 import os
 import sqlite3
 import json
+import time
 
 
 class TestS7FallbackFlowComments:
@@ -42,6 +43,10 @@ class TestS7FallbackFlowComments:
         conn.execute("""CREATE TABLE task_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT, run_id INTEGER, kind TEXT, payload TEXT, created_at REAL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS task_runs (
+            id INTEGER PRIMARY KEY, task_id TEXT, status TEXT,
+            outcome TEXT, summary TEXT, started_at INTEGER NOT NULL
         )""")
         conn.commit()
         conn.close()
@@ -616,23 +621,17 @@ class TestS7FallbackFlowComments:
         assert board.requirements_all_done("XN3RJ-PROP"), \
             "requirements_all_done should be True when #1 is done and no #0 exists"
 
-        # Create archive dir with verdict.json so _read_artifacts_from_archive finds artifacts
-        import json as _json
-        archive_dir = tmp_path / "archived" / "t_task1" / "1"
-        archive_dir.mkdir(parents=True)
-        (archive_dir / "verdict.json").write_text(_json.dumps({
-            "status": "pass",
-            "artifacts": [
-                {
-                    "kind": "git_branch",
-                    "repo": "https://hgit.haier.net/S05190/talos-pilot",
-                    "branch": "talos/t_task1",
-                    "sha": "abc123",
-                }
-            ],
-            "self_reported_artifacts": [],
-        }))
-        monkeypatch.setenv("TALOS_HOME", str(tmp_path))
+        # Insert a completed run with artifacts in the summary (E6 format)
+        conn2 = sqlite3.connect(db_path)
+        conn2.execute(
+            "INSERT INTO task_runs (id, task_id, status, outcome, summary, started_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (1, "t_task1", "done", "completed",
+             "Implemented feature.\n\n已验证制品：\n分支: https://hgit.haier.net/S05190/talos-pilot/-/tree/talos/t_task1",
+             int(time.time()))
+        )
+        conn2.commit()
+        conn2.close()
 
         # Run _check_delivered — should write delivered comment
         loop._check_delivered(FakeFlowClient())

@@ -230,8 +230,8 @@ def check_verification(decl: Declaration, bundle: CollectedBundle) -> tuple[list
         return problems, defects, []
 
     if source == "ci":
-        p, d = _check_ci(decl, bundle)
-        return p, d, []
+        p, d, va = _check_ci(decl, bundle)
+        return p, d, va
     elif source == "evidence":
         p, d = _check_evidence(decl, bundle)
         return p, d, []
@@ -421,19 +421,29 @@ def check_deliverables(
 
             # E4: Match by file name — check both title and filename fields
             # (Flow attachment structure uses title; some uploads may have filename)
-            matched = any(
-                att.get("title") == file_name or att.get("filename") == file_name
-                for att in attachments
-            )
-            if not matched:
+            matched_att = None
+            for att in attachments:
+                if att.get("title") == file_name or att.get("filename") == file_name:
+                    matched_att = att
+                    break
+
+            if not matched_att:
                 problems.append(f"Flow 附件未找到: {file_name}")
+            else:
+                # E4 verified: record the artifact so E6 can list it in the summary
+                verified_artifacts_list.append({
+                    "kind": "platform_attachment",
+                    "name": file_name,
+                    "title": matched_att.get("title", file_name),
+                    "id": matched_att.get("id", ""),
+                })
 
     return problems, defects, verified_artifacts_list
 
 
 # ── CI verification ──────────────────────────────────────────────────────
 
-def _check_ci(decl: Declaration, bundle: CollectedBundle) -> tuple[list[str], list[str]]:
+def _check_ci(decl: Declaration, bundle: CollectedBundle) -> tuple[list[str], list[str], list[dict]]:
     """Poll GitLab pipelines API for the branch/sha (§6).
 
     Decision flow:
@@ -452,30 +462,30 @@ def _check_ci(decl: Declaration, bundle: CollectedBundle) -> tuple[list[str], li
     repo_url = _get_injected_repo(decl)
     if not repo_url:
         defects.append("CI 验证无法确定仓库 URL")
-        return problems, defects
+        return problems, defects, []
 
     branch = decl.git.branch
     # P0-1: sha from GitLab API (authoritative), NOT ls-remote, NOT self-reported
     project_id = _project_id_from_url(repo_url)
     if not project_id:
         defects.append(f"无法从 URL 解析项目: {repo_url}")
-        return problems, defects
+        return problems, defects, []
 
     try:
         sha = _gitlab_branch_sha(project_id, branch)
     except RuntimeError:
         defects.append(f"CI 验证: 仓库不可达: {repo_url}")
-        return problems, defects
+        return problems, defects, []
 
     # Step 1: check if .gitlab-ci.yml exists on this branch
     ci_file_ok = _gitlab_ci_file_exists(project_id, branch)
     if ci_file_ok is False:
         defects.append(f"无流水线定义: branch={branch} 无 .gitlab-ci.yml")
-        return problems, defects
+        return problems, defects, []
     if ci_file_ok is None:
         # API error — can't determine, treat as defect
         defects.append(f"GitLab API 不可达: 无法检查 .gitlab-ci.yml")
-        return problems, defects
+        return problems, defects, []
 
     # Step 2: wait up to PIPELINE_APPEAR_WINDOW for a pipeline to appear
     appear_deadline = time.time() + PIPELINE_APPEAR_WINDOW
@@ -491,7 +501,7 @@ def _check_ci(decl: Declaration, bundle: CollectedBundle) -> tuple[list[str], li
         defects.append(
             f"流水线未触发: {PIPELINE_APPEAR_WINDOW}s 内无流水线 branch={branch}"
         )
-        return problems, defects
+        return problems, defects, []
 
     # Step 3: poll until terminal state or timeout_s
     timeout = decl.verification.timeout_s
@@ -501,25 +511,29 @@ def _check_ci(decl: Declaration, bundle: CollectedBundle) -> tuple[list[str], li
         pipelines = _gitlab_pipelines(project_id, branch, sha)
         if pipelines is None:
             defects.append("GitLab pipelines API 不可达")
-            return problems, defects
+            return problems, defects, []
 
         if not pipelines:
             # Pipeline disappeared — treat as defect
             defects.append(f"流水线消失: branch={branch}")
-            return problems, defects
+            return problems, defects, []
 
         pipe = pipelines[0]
         status = pipe.get("status", "")
         if status in ("success",):
-            return problems, defects
+            # Pipeline passed — record web_url as verified artifact
+            web_url = pipe.get("web_url", "")
+            pipe_id = pipe.get("id", "")
+            va = [{"kind": "pipeline", "web_url": web_url, "id": pipe_id}] if web_url else []
+            return problems, defects, va
         elif status in ("failed", "canceled"):
             problems.append(f"流水线 {status}: #{pipe.get('id')} branch={branch}")
-            return problems, defects
+            return problems, defects, []
         # running / pending / created / etc — keep polling
         time.sleep(PIPELINE_POLL_INTERVAL)
 
     defects.append(f"流水线超时: {timeout}s 内未出终态 branch={branch}")
-    return problems, defects
+    return problems, defects, []
 
 
 def _check_evidence(decl: Declaration, bundle: CollectedBundle) -> tuple[list[str], list[str]]:
