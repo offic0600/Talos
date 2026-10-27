@@ -87,19 +87,54 @@ mcp_servers:
         out_dir = tmpdir / "out"
         out_dir.mkdir()
 
-        # Build and run the docker command — mirror executor's actual mounts
+        # Build and run the docker command — use spawn's actual mount parameters
         # Step 1: 'hermes mcp list' verifies the flow server is configured + enabled
         # Step 2: 'hermes mcp test flow' verifies actual connection + tool discovery
-        #         (requires rw mount of mcp-tokens for meta file — the real executor
-        #          uses ro mount, but the MCP client caches meta in memory at runtime;
-        #          mcp test is a diagnostic that writes meta, so we mount rw for this test)
+        #         (mcp-tokens is now mounted rw in production, so mcp test can write meta)
+
+        # Generate mounts using the executor's actual _build_mounts function
+        from unittest.mock import MagicMock
+        from talos.executor.spawn import _build_mounts
+        from talos.executor.declarations import Declaration
+
+        task_mock = MagicMock()
+        task_mock.body = "---talos---\nplatform_id: XN3RJ-TEST\n---end---"
+        task_mock.id = "e5-test"
+        decl_mock = Declaration(skills=["talos-doc-demo"])
+
+        # _build_mounts expects tdir to have creds/mcp-tokens, out/, context.md, etc.
+        # We already created mcp_tokens_dir and out_dir; create the rest
+        # _build_mounts uses tdir/creds/mcp-tokens, tdir/out, tdir/context.md
+        test_tdir = tmpdir / "tdir"
+        test_tdir.mkdir()
+        (test_tdir / "creds").mkdir()
+        # Symlink mcp-tokens into tdir/creds/
+        import shutil as _shutil
+        _shutil.copytree(mcp_tokens_dir, test_tdir / "creds" / "mcp-tokens")
+        (test_tdir / "out").mkdir()
+        (test_tdir / "context.md").write_text("# test context")
+
+        # Create config.yaml in the expected location
+        managed_config = test_tdir / "config.yaml"
+        managed_config.write_text(config_yaml, encoding="utf-8")
+
+        # Also need plugins dir and skills dir — create empty ones
+        (test_tdir / "plugins" / "talos").mkdir(parents=True)
+        (test_tdir / "skills").mkdir()
+
+        # Generate the actual mount list
+        mounts = _build_mounts(task_mock, decl_mock, test_tdir, {})
+
+        # Build docker -v args from the mount list
+        volume_args = []
+        for m in mounts:
+            volume_args.extend(["-v", m])
+
         list_cmd = [
             "docker", "run", "--rm",
             "--name", "e5-flow-list",
             "--init",
-            "-v", f"{config_file}:{CONTAINER_HH}/config.yaml:ro",
-            "-v", f"{mcp_tokens_dir}:{CONTAINER_HH}/mcp-tokens:ro",
-            "-v", f"{out_dir}:/task/out:rw",
+        ] + volume_args + [
             "-e", f"HERMES_HOME={CONTAINER_HH}",
             "--entrypoint", "/opt/hermes/.venv/bin/hermes",
             _WORKER_IMAGE,
@@ -110,9 +145,7 @@ mcp_servers:
             "docker", "run", "--rm",
             "--name", "e5-flow-test",
             "--init",
-            "-v", f"{config_file}:{CONTAINER_HH}/config.yaml:ro",
-            "-v", f"{mcp_tokens_dir}:{CONTAINER_HH}/mcp-tokens:rw",
-            "-v", f"{out_dir}:/task/out:rw",
+        ] + volume_args + [
             "-e", f"HERMES_HOME={CONTAINER_HH}",
             "--entrypoint", "/opt/hermes/.venv/bin/hermes",
             _WORKER_IMAGE,

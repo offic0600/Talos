@@ -420,7 +420,7 @@ def _build_mounts(task: Any, decl: Declaration, tdir: Path, creds: dict) -> list
     if (creds_dir / "git-credentials").exists():
         mounts.append(f"{creds_dir / 'git-credentials'}:/task/creds/git-credentials:ro")
     if (creds_dir / "mcp-tokens").exists():
-        mounts.append(f"{creds_dir / 'mcp-tokens'}:{CONTAINER_HH}/mcp-tokens:ro")
+        mounts.append(f"{creds_dir / 'mcp-tokens'}:{CONTAINER_HH}/mcp-tokens:rw")
 
     # NO kanban directory mounted — I2/I9
 
