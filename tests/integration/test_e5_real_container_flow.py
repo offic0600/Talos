@@ -36,26 +36,87 @@ CONTAINER_HH = "/tmp/hermes-worker-home"
 
 
 def _get_host_flow_token() -> dict:
-    """Read the host Flow token cache (stripped of refresh_token per I6)."""
+    """Read the host Flow token cache (stripped of refresh_token per I6).
+
+    Does NOT skip — if the token cache is missing, the caller should fail.
+    """
     tokens_dir = os.environ.get(
         "TALOS_MCP_TOKENS_DIR",
         os.path.expanduser("~/.hermes/mcp-tokens"),
     )
     flow_file = Path(tokens_dir) / "flow.json"
     if not flow_file.exists():
-        pytest.skip("No Flow token cache available")
+        raise FileNotFoundError(f"Flow token cache not found: {flow_file}")
     data = json.loads(flow_file.read_text(encoding="utf-8"))
     # Strip refresh_token per I6
     stripped = {k: v for k, v in data.items() if k != "refresh_token"}
     return stripped
 
 
+def _refresh_flow_token_before_test():
+    """Refresh the Flow token before running the integration test.
+
+    Uses hermes venv python (has httpx2 + mcp) via subprocess because pytest
+    runs under system python which lacks these deps.
+
+    Raises AssertionError if refresh fails.
+    """
+    hermes_python = Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "python"
+    if not hermes_python.exists():
+        raise AssertionError(f"hermes venv python not found: {hermes_python}")
+
+    repo_path = str(Path(__file__).resolve().parents[2])
+    script = f"""
+import sys
+sys.path.insert(0, '{repo_path}')
+import os
+os.environ.setdefault('HERMES_KANBAN_DB', '/Users/zhaoc/.hermes/kanban/kanban.db')
+import json
+from talos.executor.spawn import _refresh_flow_token
+result = _refresh_flow_token()
+print(json.dumps({{
+    'ok': result is not None,
+    'has_token': bool(result and result.get('access_token')),
+}}))
+"""
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+        f.write(script)
+        script_path = f.name
+
+    try:
+        clean_env = dict(os.environ)
+        clean_env.pop("PYTHONPATH", None)
+        clean_env["HERMES_HOME"] = str(Path.home() / ".hermes")
+        result = subprocess.run(
+            [str(hermes_python), script_path],
+            capture_output=True, text=True, timeout=30,
+            env=clean_env,
+        )
+    finally:
+        os.unlink(script_path)
+
+    if result.returncode != 0:
+        raise AssertionError(
+            f"Flow token refresh failed (exit {result.returncode}): "
+            f"{result.stderr[-300:]}"
+        )
+    data = json.loads(result.stdout.strip().split("\n")[-1])
+    if not data.get("ok") or not data.get("has_token"):
+        raise AssertionError(
+            f"Flow token refresh returned no valid token: {result.stdout[-200:]}"
+        )
+
+
 def test_flow_mcp_connected_in_container():
     """Start a container with mcp_servers.flow config, verify connection."""
+    # Refresh Flow token before starting — fail if refresh doesn't work
+    _refresh_flow_token_before_test()
+
     token_data = _get_host_flow_token()
     access_token = token_data.get("access_token", "")
     if not access_token:
-        pytest.skip("No access_token in Flow token cache")
+        pytest.fail("No access_token in Flow token cache after refresh")
 
     flow_url = os.environ.get(
         "TALOS_FLOW_MCP_URL",
