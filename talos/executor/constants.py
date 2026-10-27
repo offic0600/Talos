@@ -94,6 +94,15 @@ WORKER_IMAGE = os.environ.get("TALOS_WORKER_IMAGE", "hermes-worker:latest")
 #: Container-internal HERMES_HOME.
 CONTAINER_HH = "/tmp/hermes-worker-home"
 
+#: Hermes binary path inside the worker container.  We call the venv hermes
+#: directly (bypassing the s6 main-wrapper.sh drop() shim) so the process
+#: runs as root (uid 0) — the same condition as the second-batch acceptance
+#: runs that passed.  Root can mkdir /work and /tmp/hermes-worker-home/cron
+#: without permission errors.  Override via TALOS_WORKER_HERMES_BIN.
+TALOS_WORKER_HERMES_BIN = os.environ.get(
+    "TALOS_WORKER_HERMES_BIN", "/opt/hermes/.venv/bin/hermes"
+)
+
 #: Tick interval (seconds).
 TICK_INTERVAL = float(os.environ.get("TALOS_TICK_INTERVAL", "5"))
 

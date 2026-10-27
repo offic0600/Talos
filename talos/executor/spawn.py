@@ -23,6 +23,7 @@ from typing import Any, Optional
 from talos.executor.constants import (
     CONTAINER_HH,
     HOME,
+    TALOS_WORKER_HERMES_BIN,
     WORKER_IMAGE,
     container_name,
     log_event,
@@ -345,15 +346,11 @@ def _build_docker_command(
         "--memory", f"{decl.resources.memory_mb}m",
         "--cpus", str(decl.resources.cpus),
         "--restart", "no",
-        # Override entrypoint: hermes-worker image has ENTRYPOINT ["hermes"],
-        # so we must use sh as entrypoint to make `$(cat ...)` work.
+        # Override entrypoint: bypass s6 main-wrapper.sh (which drops to
+        # uid 10000 via s6-setuidgid).  Running as root (uid 0) restores
+        # the condition under which the second-batch acceptance runs passed:
+        # root can mkdir /work and HERMES_HOME subdirs without PermissionError.
         "--entrypoint", "sh",
-        # Writable tmpfs for HERMES_HOME so hermes can create subdirectories
-        # (cron, cache, sessions, etc.). Without this, CONTAINER_HH is only a
-        # mount point for config.yaml (single file) and mkdir fails with
-        # PermissionError. Subpath mounts (config.yaml, skills, plugins) are
-        # layered on top of the tmpfs by Docker's mount ordering.
-        "--tmpfs", CONTAINER_HH,
     ]
 
     # Host forwarding for VPN-internal model gateways (macOS Docker Desktop).
@@ -387,12 +384,15 @@ def _build_docker_command(
     cmd.append(WORKER_IMAGE)
 
     # Worker entry point (§5.3)
+    # Call the venv hermes binary directly (TALOS_WORKER_HERMES_BIN), not the
+    # PATH hermes shim.  The shim (/opt/hermes/bin/hermes) wraps the call in
+    # s6-setuidgid to drop to uid 10000; we bypass it to run as root.
     # --accept-hooks is now redundant — managed config.yaml sets
     # hooks_auto_accept: true (v2.3 §18.2 #1). Keep --cli for headless mode.
     # With --entrypoint sh, CMD args are ["-c", '...'] (not ["sh", "-c", ...]).
     cmd.extend([
         "-c",
-        'hermes chat --cli --accept-hooks -q "$(cat /task/context.md)"',
+        f'{TALOS_WORKER_HERMES_BIN} chat --cli --accept-hooks -q "$(cat /task/context.md)"',
     ])
 
     return cmd

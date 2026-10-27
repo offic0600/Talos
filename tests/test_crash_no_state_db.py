@@ -6,8 +6,10 @@ check_model_calls silently passes when state.db is missing, causing the
 verdict to fall through to "unmet" (retried) instead of
 "instance_not_started" (blocked as environment problem).
 
-This test verifies that when state.db is missing AND the container exited
-with non-zero exit code, check_model_calls returns an error string.
+This test verifies:
+  1. When state.db is missing AND exit_code≠0/137/143 → returns error string
+  2. When state.db is missing AND exit_code=0 → returns defect (not silent)
+  3. When exit_code=137 (docker stop) → still passes (no error, no defect)
 """
 import os
 import sqlite3
@@ -59,25 +61,26 @@ def test_crash_no_state_db_nonzero_exit_returns_error():
         # No state.db created in tdir or workspace_path
 
         decl = _make_decl()
-        result = check_model_calls(decl, bundle)
+        error, defects = check_model_calls(decl, bundle)
 
         # SHOULD return an error string (not None)
-        assert result is not None, (
+        assert error is not None, (
             "check_model_calls returned None when state.db is missing and "
             "exit_code=1. Container crashed before hermes could initialize — "
             "this should be flagged as 'instance_not_started' (environment "
             "problem), not silently passed."
         )
-        assert "exit" in result.lower() or "crash" in result.lower() or "state" in result.lower(), (
-            f"Error message should mention the crash/state.db absence: {result}"
+        assert "exit" in error.lower() or "crash" in error.lower() or "state" in error.lower(), (
+            f"Error message should mention the crash/state.db absence: {error}"
         )
 
 
-def test_no_state_db_zero_exit_still_passes():
-    """When exit_code=0 and no state.db, still pass (don't false-positive).
+def test_no_state_db_zero_exit_returns_defect():
+    """When exit_code=0 and no state.db, return a defect (not silent).
 
-    A clean exit without state.db might be a task that doesn't use hermes
-    (e.g. a script-only task). We only flag non-zero exits as crashes.
+    A clean exit without state.db means we can't verify model calls.
+    Previously this was silently skipped; now it must produce a defect
+    so the verdict has a trace.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         tdir = Path(tmpdir)
@@ -90,9 +93,17 @@ def test_no_state_db_zero_exit_still_passes():
         )
 
         decl = _make_decl()
-        result = check_model_calls(decl, bundle)
-        assert result is None, (
-            f"check_model_calls should pass when exit_code=0 and no state.db: {result}"
+        error, defects = check_model_calls(decl, bundle)
+        assert error is None, (
+            f"check_model_calls should not return error when exit_code=0: {error}"
+        )
+        assert len(defects) > 0, (
+            "check_model_calls should return a defect when state.db is missing "
+            "and exit_code=0. Previously this was silently skipped — now it "
+            "must produce a defect for traceability."
+        )
+        assert "state.db" in defects[0] or "模型调用" in defects[0], (
+            f"Defect should mention state.db or model calls: {defects}"
         )
 
 
@@ -113,7 +124,7 @@ def test_no_state_db_docker_stop_still_passes():
         )
 
         decl = _make_decl()
-        result = check_model_calls(decl, bundle)
-        assert result is None, (
-            f"check_model_calls should pass when exit_code=137 (docker stop): {result}"
+        error, defects = check_model_calls(decl, bundle)
+        assert error is None, (
+            f"check_model_calls should pass when exit_code=137 (docker stop): {error}"
         )

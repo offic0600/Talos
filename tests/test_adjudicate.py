@@ -55,6 +55,23 @@ from talos.executor.constants import task_dir
 
 # ── Helpers ────────────────────────────────────────────────────
 
+
+def _create_test_state_db(path: Path) -> None:
+    """Create a minimal state.db with one assistant message.
+
+    check_model_calls reads the ``messages`` table and counts
+    ``role='assistant'`` rows. Tests that use ``make_bundle`` need
+    a valid state.db so the model-call check passes (requires_model_call
+    defaults to True).
+    """
+    import sqlite3
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE messages (role TEXT, content TEXT)")
+    conn.execute("INSERT INTO messages VALUES ('assistant', 'test response')")
+    conn.commit()
+    conn.close()
+
 def make_decl(
     artifacts: list[ArtifactSpec] | None = None,
     git: GitSpec | None = None,
@@ -84,6 +101,9 @@ def make_bundle(
     """Build a CollectedBundle for testing."""
     tdir = tmp_path / "tdir"
     tdir.mkdir(parents=True, exist_ok=True)
+    # Create a minimal state.db with one assistant message so
+    # check_model_calls passes (requires_model_call defaults to True).
+    _create_test_state_db(tdir / "state.db")
     return CollectedBundle(
         task_id="t_test",
         run_id=1,

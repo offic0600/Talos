@@ -729,6 +729,50 @@ def _self_check(
         print(f"[talos-executor] self-check (6/8) config render: FAIL — {e}")
         sys.exit(1)
 
+    # ── (7) Worker container runs as root with TALOS_WORKER_HERMES_BIN — HARD FAIL ─
+    # Verifies that the venv hermes binary exists inside the worker image and
+    # runs as uid 0.  When the image is upgraded and the binary path changes,
+    # this check will fail and prevent silent breakage.
+    from talos.executor.constants import TALOS_WORKER_HERMES_BIN
+    try:
+        probe = subprocess.run(
+            [
+                "docker", "run", "--rm", "--entrypoint", "sh",
+                worker_image,
+                "-c", f"id && {TALOS_WORKER_HERMES_BIN} --version 2>&1 | head -1",
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        if probe.returncode != 0:
+            print(
+                f"[talos-executor] self-check (7/8) root entrypoint: FAIL — "
+                f"docker run exited {probe.returncode}: {probe.stderr.strip()}"
+            )
+            sys.exit(1)
+        out = probe.stdout.strip()
+        if "uid=0(root)" not in out:
+            print(
+                f"[talos-executor] self-check (7/8) root entrypoint: FAIL — "
+                f"container not running as root: {out}"
+            )
+            sys.exit(1)
+        # Extract version line (second line of output)
+        lines = [l for l in out.splitlines() if l.strip()]
+        version_line = lines[1] if len(lines) > 1 else ""
+        print(
+            f"[talos-executor] self-check (7/8) root entrypoint: OK "
+            f"(uid=0, {TALOS_WORKER_HERMES_BIN}, {version_line})"
+        )
+    except subprocess.TimeoutExpired:
+        print("[talos-executor] self-check (7/8) root entrypoint: FAIL — docker run timed out")
+        sys.exit(1)
+    except FileNotFoundError:
+        print("[talos-executor] self-check (7/8) root entrypoint: FAIL — docker not found")
+        sys.exit(1)
+    except Exception as e:
+        print(f"[talos-executor] self-check (7/8) root entrypoint: FAIL — {e}")
+        sys.exit(1)
+
 
 def run_executor(
     *,

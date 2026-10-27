@@ -243,7 +243,7 @@ def check_verification(decl: Declaration, bundle: CollectedBundle) -> tuple[list
 
 # ── Zero model-call check (设计侧方案 1) ──────────────────────────────────
 
-def check_model_calls(decl: Declaration, bundle: CollectedBundle) -> Optional[str]:
+def check_model_calls(decl: Declaration, bundle: CollectedBundle) -> tuple[Optional[str], list[str]]:
     """检查实例是否至少有一次模型调用（助手消息）。
 
     零次模型调用 = 实例根本没能开工 = 环境缺陷。
@@ -251,11 +251,12 @@ def check_model_calls(decl: Declaration, bundle: CollectedBundle) -> Optional[st
     不用退出码判断——那次故障里退出码是 0。
 
     Returns:
-        None — 检查通过（有助手消息或声明关闭了此检查）。
-        str — 判定成立的错误描述，用于评论和 block_task。
+        (None, []) — 检查通过（有助手消息或声明关闭了此检查）。
+        (str, []) — 判定成立的错误描述，用于评论和 block_task。
+        (None, [defects]) — 检查未触发但存有缺陷（如 state.db 缺失）。
     """
     if not decl.requires_model_call:
-        return None
+        return None, []
 
     # state.db 路径：workspace 或 tdir 根下
     state_db_candidates: list[Path] = []
@@ -283,10 +284,18 @@ def check_model_calls(decl: Declaration, bundle: CollectedBundle) -> Optional[st
         if ec is not None and ec != 0 and ec not in (137, 143):
             return (
                 f"容器异常退出 (exit_code={ec})，"
-                f"未产生 state.db，实例未启动"
+                f"未产生 state.db，实例未启动",
+                [],
             )
-        # 退出码正常或无法判定时，不触发此检查。
-        return None
+        # 退出码正常但 state.db 缺失：不准静默跳过。
+        # 记 error 事件 + defect，让裁决有迹可循。
+        log_event(
+            "error",
+            msg="state.db 缺失，无法核对模型调用次数",
+            task_id=getattr(bundle, "task_id", None),
+            run_id=getattr(bundle, "run_id", None),
+        )
+        return None, ["无法核对模型调用：state.db 缺失"]
 
     try:
         import sqlite3
@@ -297,22 +306,34 @@ def check_model_calls(decl: Declaration, bundle: CollectedBundle) -> Optional[st
         ).fetchall()]
         if "messages" not in tables:
             conn.close()
-            return None  # 无 messages 表，不触发
+            log_event(
+                "error",
+                msg="state.db 无 messages 表，无法核对模型调用次数",
+                task_id=getattr(bundle, "task_id", None),
+                run_id=getattr(bundle, "run_id", None),
+            )
+            return None, ["无法核对模型调用：state.db 无 messages 表"]
 
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE role = 'assistant'"
         ).fetchone()[0]
         conn.close()
-    except Exception:
-        # 读取失败 → 不触发，交给其他检查处理
-        return None
+    except Exception as e:
+        log_event(
+            "error",
+            msg=f"state.db 读取失败: {e}",
+            task_id=getattr(bundle, "task_id", None),
+            run_id=getattr(bundle, "run_id", None),
+        )
+        return None, [f"无法核对模型调用：state.db 读取失败: {e}"]
 
     if count == 0:
         return (
             "实例未能启动（零次模型调用），疑似环境问题，"
-            "请优先检查容器到模型网关的网络与容器内配置"
+            "请优先检查容器到模型网关的网络与容器内配置",
+            [],
         )
-    return None
+    return None, []
 
 
 def check_deliverables(
@@ -744,7 +765,7 @@ def adjudicate(
     # 这个检查在所有其他 checks 之前执行。
     # 理由：实例哪怕只说一句话也会留记录，一条都没有只可能是它没跑起来。
     # 不用退出码判断——那次故障里退出码是 0。
-    instance_error = check_model_calls(decl, bundle)
+    instance_error, model_call_defects = check_model_calls(decl, bundle)
     if instance_error:
         verdict = Verdict(
             status="instance_not_started",
@@ -774,7 +795,7 @@ def adjudicate(
             pass
 
     problems: list[str] = []
-    defects: list[str] = []
+    defects: list[str] = list(model_call_defects)  # from check_model_calls
     checker_error: Optional[str] = None
     check_name = ""
 
