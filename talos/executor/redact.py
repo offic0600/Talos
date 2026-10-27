@@ -73,6 +73,22 @@ def redact_flow_token_in_bytes(data: bytes, token: str) -> bytes:
     return data.replace(token.encode("utf-8"), b"***")
 
 
+# Match any string starting with flow_oauth_ followed by at least 8 word chars.
+# This catches tokens we don't know about (e.g. already-refreshed host tokens
+# that differ from the per-task token).
+import re as _re
+_FLOW_PREFIX_RE = _re.compile(r"flow_oauth_[A-Za-z0-9_-]{8,}")
+
+
+def redact_flow_prefix(s: str) -> str:
+    """Replace any string matching flow_oauth_<8+ chars> with ***.
+
+    Wildcard catch-all: even if we don't know the exact token value,
+    any Flow OAuth token pattern is redacted.
+    """
+    return _FLOW_PREFIX_RE.sub("***", s)
+
+
 def redact_env(inspect_json: dict) -> dict:
     """Redact ALL environment variables in a ``docker inspect`` JSON (v2.3 §18.2 #5).
 

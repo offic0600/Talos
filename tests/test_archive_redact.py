@@ -116,7 +116,7 @@ class TestArchiveStateDbRedaction:
         )
 
         # Archive with token redaction enabled
-        with patch("talos.executor.archive._get_flow_access_token", return_value=FAKE_TOKEN):
+        with patch("talos.executor.archive._get_all_flow_tokens", return_value=[FAKE_TOKEN]):
             adir = archive_fn("t_test", 1, bundle)
 
         # Read archived state.db
@@ -159,7 +159,7 @@ class TestArchiveStateDbRedaction:
             exit_code=0,
         )
 
-        with patch("talos.executor.archive._get_flow_access_token", return_value=FAKE_TOKEN):
+        with patch("talos.executor.archive._get_all_flow_tokens", return_value=[FAKE_TOKEN]):
             adir = archive_fn("t_test", 1, bundle)
 
         trace_archived = adir / "trace.jsonl"
