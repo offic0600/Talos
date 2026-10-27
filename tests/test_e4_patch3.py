@@ -106,10 +106,15 @@ class TestStrictParsing:
 
 
 class TestTitleMatching:
-    """Patch 3.3: matching by filename OR title, title can differ from filename."""
+    """E4 matching: title must equal declared filename (ZhaoC decision).
 
-    def test_match_by_title_different_from_filename(self, tmp_path):
-        """Attachment with title != declared filename still matches if filename field matches."""
+    Previously matched by title OR filename field, but Flow attachments
+    don't have a filename field — only {id, title, url}. Now matches
+    by title only.
+    """
+
+    def test_match_by_title_equal_to_declared_filename(self, tmp_path):
+        """Attachment with title == declared filename matches."""
         from talos.executor.adjudicate import check_deliverables
         from talos.executor.declarations import DeliverableSpec
 
@@ -121,7 +126,32 @@ class TestTitleMatching:
         bundle.tdir = tmp_path
         (tmp_path / "spec.md").write_text("content")
 
-        # Attachment title is "规格说明.md" but filename field is "spec.md"
+        # Attachment title is "spec.md" — matches
+        fake_client = MagicMock()
+        fake_client.list_issue_attachments_excluding_uri_list = AsyncMock(
+            return_value=[{"title": "spec.md", "url": "/uploads/spec.md"}]
+        )
+        with patch("talos.executor.adjudicate.FlowClient", return_value=fake_client):
+            problems, defects, _ = check_deliverables(
+                decl, bundle, platform_id="XN3RJ-75756"
+            )
+        assert not problems, "title == declared filename should not produce problems"
+
+    def test_no_match_when_title_differs_from_filename(self, tmp_path):
+        """Attachment with title != declared filename does NOT match (even if
+        a filename field exists that would match)."""
+        from talos.executor.adjudicate import check_deliverables
+        from talos.executor.declarations import DeliverableSpec
+
+        decl = MagicMock()
+        decl.deliverables = [DeliverableSpec(kind="platform_attachment", path="spec.md")]
+        bundle = MagicMock()
+        bundle.result_json = None
+        bundle.workspace_path = tmp_path
+        bundle.tdir = tmp_path
+        (tmp_path / "spec.md").write_text("content")
+
+        # Attachment title is "规格说明.md" — does NOT match "spec.md"
         fake_client = MagicMock()
         fake_client.list_issue_attachments_excluding_uri_list = AsyncMock(
             return_value=[{"title": "规格说明.md", "filename": "spec.md",
@@ -131,7 +161,9 @@ class TestTitleMatching:
             problems, defects, _ = check_deliverables(
                 decl, bundle, platform_id="XN3RJ-75756"
             )
-        assert not problems, "filename field match should not produce problems"
+        assert any("未找到" in p for p in problems), (
+            "title != declared filename should produce a problem"
+        )
 
     def test_match_by_title_when_no_filename_field(self, tmp_path):
         """Attachment with only title field matching declared filename still matches."""
