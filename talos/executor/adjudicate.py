@@ -270,15 +270,22 @@ def check_model_calls(decl: Declaration, bundle: CollectedBundle) -> Optional[st
             break
 
     if state_db is None:
-        # state.db 不存在 → 无法判定，不触发此检查。
+        # state.db 不存在。
         #
-        # 边缘情况：原说由 check_verification 的 evidence 分支处理，
-        # 但 check_verification 只在 verification.source=evidence 时才跑。
-        # 如果 verification.source=ci（或 none）且 state.db 缺失，
-        # 没有任何分支会报告这个问题。
-        # 概率低——CI 来源的 task 通常有 state.db（容器跑过就有）。
-        # 写明免得以后踩：如果将来出现 CI 来源 + 无 state.db 的组合，
-        # 需要在这里加一条 defect 而不是静默跳过。
+        # 如果容器以异常退出码退出（非 0、非 137/143 的 docker stop），
+        # 说明 hermes 根本没跑起来（如 PermissionError 崩溃），
+        # 应判为 instance_not_started（环境缺陷），而不是静默跳过
+        # 让裁决落到 unmet（会被重试，浪费资源）。
+        #
+        # 137=SIGKILL, 143=SIGTERM 是 docker stop / 超时 kill 的正常退出码，
+        # 不算崩溃。
+        ec = bundle.exit_code
+        if ec is not None and ec != 0 and ec not in (137, 143):
+            return (
+                f"容器异常退出 (exit_code={ec})，"
+                f"未产生 state.db，实例未启动"
+            )
+        # 退出码正常或无法判定时，不触发此检查。
         return None
 
     try:

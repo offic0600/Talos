@@ -348,6 +348,12 @@ def _build_docker_command(
         # Override entrypoint: hermes-worker image has ENTRYPOINT ["hermes"],
         # so we must use sh as entrypoint to make `$(cat ...)` work.
         "--entrypoint", "sh",
+        # Writable tmpfs for HERMES_HOME so hermes can create subdirectories
+        # (cron, cache, sessions, etc.). Without this, CONTAINER_HH is only a
+        # mount point for config.yaml (single file) and mkdir fails with
+        # PermissionError. Subpath mounts (config.yaml, skills, plugins) are
+        # layered on top of the tmpfs by Docker's mount ordering.
+        "--tmpfs", CONTAINER_HH,
     ]
 
     # Host forwarding for VPN-internal model gateways (macOS Docker Desktop).
