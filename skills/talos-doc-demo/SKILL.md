@@ -34,6 +34,7 @@ markdown document based on the requirements in the kanban task body.
    - Use the `create_attachment` Flow MCP tool with:
      - `issue`: the `platform_id` value (e.g. `XN3RJ-75756`)
      - `filename`: `spec.md`
+     - `title`: `spec.md` — **must equal the declared filename exactly** (e.g. `spec.md`)
      - `contentType`: `text/markdown`
      - `base64Content`: base64-encoded file contents
      - `sha256`: SHA-256 hex digest of the file bytes
