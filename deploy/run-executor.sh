@@ -17,7 +17,7 @@ fi
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Docker.app/Contents/Resources/bin
 
 # Resolve repo + hermes-agent paths
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_DIR="${TALOS_REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 HERMES_AGENT="${HERMES_HOME:-$HOME/.hermes}/hermes-agent"
 export PYTHONPATH="${REPO_DIR}:${HERMES_AGENT}"
 

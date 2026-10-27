@@ -51,3 +51,7 @@ def test_self_check_includes_flow_deps():
     assert "sys.exit(1)" in content, (
         "_self_check Flow deps check must hard-fail (sys.exit(1)) on ImportError."
     )
+    # (9) deploy script sha256 check
+    assert "deploy script sha256" in content, (
+        "_self_check must have a deploy script sha256 check (item 9)."
+    )

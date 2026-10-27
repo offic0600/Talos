@@ -793,6 +793,29 @@ def _self_check(
         )
         sys.exit(1)
 
+    # ── (9) Deploy script sha256 match — WARN ────────────────────────
+    # The launchd plist points at ~/.hermes/talos/run-executor.sh (copy),
+    # not the repo script (TCC blocks ~/Documents). Warn if they diverge.
+    import hashlib
+    copy_script = os.path.expanduser("~/.hermes/talos/run-executor.sh")
+    repo_script = os.path.join(
+        os.environ.get("TALOS_REPO_DIR", os.path.expanduser(
+            "~/Documents/Projects/AI-Native-Delivery/Talos")),
+        "deploy/run-executor.sh")
+    try:
+        with open(copy_script, "rb") as f:
+            copy_hash = hashlib.sha256(f.read()).hexdigest()
+        with open(repo_script, "rb") as f:
+            repo_hash = hashlib.sha256(f.read()).hexdigest()
+        if copy_hash == repo_hash:
+            print(f"[talos-executor] self-check (9) deploy script sha256: OK (match)")
+        else:
+            print(f"[talos-executor] self-check (9) deploy script sha256: WARN — copy and repo differ")
+            print(f"  copy: {copy_hash}")
+            print(f"  repo: {repo_hash}")
+    except FileNotFoundError as e:
+        print(f"[talos-executor] self-check (9) deploy script sha256: WARN — {e}")
+
 
 def run_executor(
     *,
