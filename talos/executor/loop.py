@@ -773,6 +773,26 @@ def _self_check(
         print(f"[talos-executor] self-check (7/8) root entrypoint: FAIL — {e}")
         sys.exit(1)
 
+    # ── (8) Flow client dependencies importable — HARD FAIL ──────────
+    # The executor's adjudicator uses FlowClient (talos/flow/client.py) to
+    # verify platform attachments (E4).  FlowClient needs httpx2 + mcp.
+    # /usr/local/bin/python3 (3.12) lacks these; the hermes venv python (3.14)
+    # has them.  This check catches running the executor under the wrong
+    # interpreter before it silently degrades every doc-task verdict.
+    try:
+        import httpx2  # noqa: F401
+        import mcp  # noqa: F401
+        print("[talos-executor] self-check (8/8) Flow deps (httpx2, mcp): OK")
+    except ImportError as e:
+        print(
+            f"[talos-executor] self-check (8/8) Flow deps (httpx2, mcp): FAIL — {e}"
+        )
+        print(
+            "[talos-executor] hint: executor must run under hermes venv python "
+            "(deploy/run-executor.sh), not /usr/local/bin/python3"
+        )
+        sys.exit(1)
+
 
 def run_executor(
     *,

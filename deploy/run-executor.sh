@@ -25,4 +25,8 @@ export PYTHONPATH="${REPO_DIR}:${HERMES_AGENT}"
 export PYTHONUNBUFFERED=1
 
 cd "$REPO_DIR"
-exec /usr/local/bin/python3 -u -m talos.executor.main
+
+# Use hermes venv python (3.14) — it has httpx2 + mcp which /usr/local/bin/python3 (3.12) lacks.
+# This matches deploy/run-scheduler.sh (v1.4 §21).
+HERMES_VENV="${HERMES_HOME:-$HOME/.hermes}/hermes-agent/venv/bin/python"
+exec "$HERMES_VENV" -u -m talos.executor.main
