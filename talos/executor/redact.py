@@ -60,6 +60,19 @@ def _redact_value(value: Any) -> Any:
     return value
 
 
+def redact_flow_token_in_bytes(data: bytes, token: str) -> bytes:
+    """Replace all occurrences of a Flow access_token original in binary data.
+
+    Used by archive.py to strip tokens from state.db (SQLite binary) and
+    trace.jsonl (text) before writing to the archive directory.
+
+    If the token is empty or too short, returns data unchanged (no-op).
+    """
+    if not token or len(token) < 8:
+        return data
+    return data.replace(token.encode("utf-8"), b"***")
+
+
 def redact_env(inspect_json: dict) -> dict:
     """Redact ALL environment variables in a ``docker inspect`` JSON (v2.3 §18.2 #5).
 
