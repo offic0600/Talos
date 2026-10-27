@@ -29,9 +29,78 @@ from talos.executor.constants import (
     log_event,
     task_dir,
 )
-from talos.executor.credentials import mint_credentials
+from talos.executor.credentials import mint_credentials, TokenExpiryError
 from talos.executor.declarations import Declaration, _extract_repo, load_declarations, parse_binding_block
 from talos.executor.sentinel import start_sentinel
+
+
+# ── Token expiry check (E5 §3) ──────────────────────────────────────────
+
+def _refresh_flow_token() -> dict | None:
+    """Refresh the Flow access_token via the hermes MCP client.
+
+    Runs `hermes mcp refresh flow` on the host. Returns the refreshed
+    token data dict on success, None on failure.
+    """
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["/Users/zhaoc/.hermes/hermes-agent/venv/bin/hermes", "mcp", "refresh", "flow"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            log_event("token_refresh_failed", msg=f"exit={result.returncode}")
+            return None
+        # Read the updated token file
+        import json
+        token_path = os.path.expanduser("~/.hermes/mcp-tokens/flow.json")
+        with open(token_path) as f:
+            return json.load(f)
+    except Exception as e:
+        log_event("token_refresh_failed", msg=str(e))
+        return None
+
+
+def check_flow_token_expiry(decl, token_data: dict) -> dict:
+    """Check Flow token validity before dispatching a platform-credential task.
+
+    Returns the (possibly refreshed) token_data dict.
+    Raises TokenExpiryError if the token cannot be refreshed.
+
+    - task_max_runtime = 60 + verification_timeout_s + 60
+    - required_remaining = task_max_runtime + 300
+    """
+    has_platform = any(
+        getattr(c, "kind", c.get("kind", "") if isinstance(c, dict) else "") == "platform"
+        for c in getattr(decl, "credentials", [])
+    )
+    if not has_platform:
+        return token_data
+
+    verification_timeout_s = 0
+    if getattr(decl, "verification", None):
+        if decl.verification.required:
+            verification_timeout_s = decl.verification.timeout_s
+    task_max_runtime = 60 + verification_timeout_s + 60
+    required_remaining = task_max_runtime + 300
+
+    expires_at = token_data.get("expires_at", 0)
+    now = time.time()
+    remaining = expires_at - now
+
+    if remaining > required_remaining:
+        return token_data
+
+    # Need to refresh
+    log_event("token_refresh_needed",
+              extra={"remaining_s": int(remaining), "required_s": required_remaining})
+    refreshed = _refresh_flow_token()
+    if refreshed and refreshed.get("access_token"):
+        return refreshed
+
+    raise TokenExpiryError(
+        f"令牌剩余有效期不足（{int(remaining)}s < {required_remaining}s），刷新失败，不派发此任务"
+    )
 
 
 def _extract_bindings(body: str) -> dict[str, str]:
@@ -540,6 +609,27 @@ def make_spawn_fn():
                 log_event("error", task_id=task.id, run_id=run_id,
                           msg=f"I11 block_task failed: {e}")
             return None
+
+        # E5 §3: Check Flow token expiry before dispatching platform-credential tasks
+        has_platform_cred = any(
+            getattr(c, "kind", c.get("kind", "") if isinstance(c, dict) else "") == "platform"
+            for c in getattr(decl, "credentials", [])
+        )
+        if has_platform_cred:
+            import json as _json
+            token_path = os.path.expanduser("~/.hermes/mcp-tokens/flow.json")
+            try:
+                with open(token_path) as f:
+                    token_data = _json.load(f)
+                token_data = check_flow_token_expiry(decl, token_data)
+            except TokenExpiryError as e:
+                log_event("error", task_id=task.id, run_id=run_id,
+                          msg=f"令牌有效期检查失败: {e}")
+                return None
+            except FileNotFoundError:
+                log_event("error", task_id=task.id, run_id=run_id,
+                          msg="Flow 令牌缓存文件不存在")
+                return None
 
         # Mint credentials (§9)
         creds = mint_credentials(task, decl.credentials, repo_url, tdir)

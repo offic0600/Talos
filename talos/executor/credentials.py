@@ -22,6 +22,11 @@ from typing import Any, Optional
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
+
+class TokenExpiryError(Exception):
+    """Raised when the Flow access_token cannot be refreshed before dispatch."""
+    pass
+
 from talos.executor.constants import GITLAB_ADMIN_TOKEN, GITLAB_URL, log_event
 
 
