@@ -37,27 +37,56 @@ from talos.executor.sentinel import start_sentinel
 # ── Token expiry check (E5 §3) ──────────────────────────────────────────
 
 def _refresh_flow_token() -> dict | None:
-    """Refresh the Flow access_token via the hermes MCP client.
+    """Refresh the Flow access_token via the Flow MCP client.
 
-    Runs `hermes mcp refresh flow` on the host. Returns the refreshed
-    token data dict on success, None on failure.
+    Sends a read-only request (get_workspace) through the hermes OAuth client,
+    which automatically refreshes the token if it's near expiry. After the
+    request, re-reads flow.json to get the updated token.
+
+    Returns the refreshed token data dict on success, None on failure.
+
+    Note: This replaced the original subprocess approach (`hermes mcp refresh
+    flow`) from commit 63f3d77 because that command does not exist — hermes mcp
+    has `reauth` (interactive, needs browser) but not `refresh`. The Flow MCP
+    client's OAuth layer handles refresh automatically when needed.
     """
-    import subprocess
+    import json as _json
+    import asyncio
+
+    token_path = os.path.expanduser("~/.hermes/mcp-tokens/flow.json")
     try:
-        result = subprocess.run(
-            ["/Users/zhaoc/.hermes/hermes-agent/venv/bin/hermes", "mcp", "refresh", "flow"],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode != 0:
-            log_event("token_refresh_failed", msg=f"exit={result.returncode}")
-            return None
-        # Read the updated token file
-        import json
-        token_path = os.path.expanduser("~/.hermes/mcp-tokens/flow.json")
         with open(token_path) as f:
-            return json.load(f)
+            old_expires = _json.load(f).get("expires_at", 0)
+    except Exception:
+        old_expires = 0
+
+    try:
+        from talos.scheduler.flow import SchedulerFlowClient
+
+        async def _do_refresh():
+            client = SchedulerFlowClient()
+            await client._call_tool("get_workspace", {})
+
+        asyncio.run(_do_refresh())
     except Exception as e:
-        log_event("token_refresh_failed", msg=str(e))
+        log_event("token_refresh_failed", msg=f"Flow client request failed: {e}")
+        return None
+
+    # Re-read the token file — the OAuth client may have refreshed it
+    try:
+        with open(token_path) as f:
+            new_data = _json.load(f)
+        new_expires = new_data.get("expires_at", 0)
+        has_at = bool(new_data.get("access_token"))
+        if new_expires > old_expires:
+            return new_data
+        # Token wasn't near expiry so MCP client didn't refresh it.
+        # That's still a valid state — return the current token.
+        if has_at:
+            return new_data
+        return None
+    except Exception as e:
+        log_event("token_refresh_failed", msg=f"Re-read token file failed: {e}")
         return None
 
 
