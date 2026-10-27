@@ -8,6 +8,7 @@ Rules:
   when fallback is used.
 - Executor raw reasons / parse errors only go to kanban task comments, not Flow.
 """
+import os
 import sqlite3
 import json
 
@@ -614,6 +615,24 @@ class TestS7FallbackFlowComments:
         # Check: requirements_all_done should return True (no #0, #1 is done)
         assert board.requirements_all_done("XN3RJ-PROP"), \
             "requirements_all_done should be True when #1 is done and no #0 exists"
+
+        # Create archive dir with verdict.json so _read_artifacts_from_archive finds artifacts
+        import json as _json
+        archive_dir = tmp_path / "archived" / "t_task1" / "1"
+        archive_dir.mkdir(parents=True)
+        (archive_dir / "verdict.json").write_text(_json.dumps({
+            "status": "pass",
+            "artifacts": [
+                {
+                    "kind": "git_branch",
+                    "repo": "https://hgit.haier.net/S05190/talos-pilot",
+                    "branch": "talos/t_task1",
+                    "sha": "abc123",
+                }
+            ],
+            "self_reported_artifacts": [],
+        }))
+        monkeypatch.setenv("TALOS_HOME", str(tmp_path))
 
         # Run _check_delivered — should write delivered comment
         loop._check_delivered(FakeFlowClient())

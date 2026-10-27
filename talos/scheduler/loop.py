@@ -964,8 +964,43 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
                      platform_id=platform_id, error=str(e), replay=True)
 
 
+def _read_artifacts_from_archive(task_id: str) -> list[dict]:
+    """Read artifacts from the archived verdict.json for a task.
+
+    Looks in ~/.hermes/talos/archived/<task_id>/<run_id>/verdict.json
+    for the latest run's verdict and extracts:
+    - verdict.artifacts (git_branch, platform_attachment)
+    - verdict.self_reported_artifacts (file paths for doc tasks)
+    """
+    import json
+    archive_base = Path(os.environ.get("TALOS_HOME", os.path.expanduser("~/.hermes/talos"))) / "archived" / task_id
+    if not archive_base.exists():
+        return []
+
+    # Find the latest run directory
+    run_dirs = sorted([d for d in archive_base.iterdir() if d.is_dir()], key=lambda p: int(p.name) if p.name.isdigit() else 0)
+    if not run_dirs:
+        return []
+
+    verdict_path = run_dirs[-1] / "verdict.json"
+    if not verdict_path.exists():
+        return []
+
+    try:
+        with open(verdict_path) as f:
+            v = json.load(f)
+        artifacts = list(v.get("artifacts", []))
+        # Also include self_reported_artifacts (file kind for doc tasks)
+        for art in v.get("self_reported_artifacts", []):
+            if art.get("kind") == "file" and art not in artifacts:
+                artifacts.append(art)
+        return artifacts
+    except Exception as e:
+        log_event("error", msg=f"_read_artifacts_from_archive failed for {task_id}: {e}")
+        return []
+
+
 def _check_delivered(client: SchedulerFlowClient) -> None:
-    """Check if any requirements are all-done and need delivered writeback."""
     # Query all unique platform_ids from idempotency_key patterns
     from talos.scheduler.board import _connect
     try:
@@ -985,6 +1020,16 @@ def _check_delivered(client: SchedulerFlowClient) -> None:
                 from talos.scheduler.board import get_existing_tasks
                 tasks = get_existing_tasks(pid)
                 if tasks:
-                    writeback_delivered(client, pid, tasks[0]["task_id"], [])
+                    # Try each task until we find one with artifacts
+                    # (proposal tasks t_*_prop won't have verdict.json)
+                    artifacts = []
+                    task_id = tasks[0]["task_id"]
+                    for t in tasks:
+                        arts = _read_artifacts_from_archive(t["task_id"])
+                        if arts:
+                            artifacts = arts
+                            task_id = t["task_id"]
+                            break
+                    writeback_delivered(client, pid, task_id, artifacts)
     except Exception as e:
         log_event("error", msg=f"_check_delivered failed: {e}")

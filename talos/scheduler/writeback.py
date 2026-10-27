@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from talos.scheduler.constants import (
@@ -238,7 +239,11 @@ def writeback_delivered(
     task_id: str,
     artifacts: list[dict],
 ) -> bool:
-    """Write delivered comment to Flow (§5)."""
+    """Write delivered comment to Flow (§5).
+
+    artifacts must be non-empty — read from verdict.json in the archive.
+    If artifacts is empty, log error and return False (don't write "无制品").
+    """
     if has_writeback_marker(task_id, "delivered", platform_id):
         return True
 
@@ -250,7 +255,26 @@ def writeback_delivered(
             parts.append(f"分支: {repo}/-/tree/{branch}")
         elif art.get("kind") == "platform_attachment":
             parts.append(f"附件: {art.get('title', art.get('filename', ''))}")
-    body = f"[Talos] 已交付：{'; '.join(parts) if parts else '无制品'}"
+        elif art.get("kind") == "file":
+            # Doc tasks report files; use title if available, else path
+            name = art.get("title", art.get("filename", ""))
+            if not name:
+                path = art.get("path", "")
+                name = Path(path).name if path else "未知文件"
+            parts.append(f"附件: {name}")
+
+    if not parts:
+        # No artifacts found — don't write "无制品", log error and skip.
+        # The next tick will retry (no writeback marker recorded).
+        log_event(
+            "error",
+            msg=f"writeback_delivered: no artifacts found for task {task_id}, "
+                f"skipping comment (will retry next tick)",
+            platform_id=platform_id,
+        )
+        return False
+
+    body = f"[Talos] 已交付：{'; '.join(parts)}"
 
     # I19: record pending writeback with full text before attempting Flow
     _record_pending_writeback(task_id, "delivered", platform_id, body)

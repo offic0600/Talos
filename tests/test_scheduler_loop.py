@@ -542,6 +542,26 @@ class TestSchedulerLoopDelivered:
         conn.commit()
         conn.close()
 
+        # Create archive dir with verdict.json containing artifacts
+        # so _read_artifacts_from_archive can find them
+        import json as _json
+        archive_dir = tmp_path / "archived" / "t-done-1" / "1"
+        archive_dir.mkdir(parents=True)
+        (archive_dir / "verdict.json").write_text(_json.dumps({
+            "status": "pass",
+            "artifacts": [
+                {
+                    "kind": "git_branch",
+                    "repo": "https://hgit.haier.net/S05190/talos-pilot",
+                    "branch": "talos/t-done-1",
+                    "sha": "abc123",
+                }
+            ],
+            "self_reported_artifacts": [],
+        }))
+        import os as _os
+        _os.environ["TALOS_HOME"] = str(tmp_path)
+
         # No new issues to process
         fake_client.set_issues([])
 
@@ -572,6 +592,7 @@ class TestSchedulerLoopDelivered:
         finally:
             for p in patches:
                 p.stop()
+            _os.environ.pop("TALOS_HOME", None)
 
 
 # ── Test 7: block loop in triage → handled as blocked ────────────────────
