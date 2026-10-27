@@ -28,6 +28,10 @@ from talos.executor.constants import archive_dir, log_event, task_dir
 from talos.executor.redact import redact_env, redact_flow_token_in_bytes, redact_flow_prefix
 
 
+class RedactError(Exception):
+    """Raised when state.db redaction fails (token found after VACUUM)."""
+
+
 def _get_host_tokens_dir() -> Path:
     """Return the host mcp-tokens directory path."""
     import os
@@ -72,19 +76,53 @@ def _get_all_flow_tokens(tdir: Path) -> list[str]:
 
 
 def _redact_sqlite(src: Path, dest: Path, tokens: list[str]) -> None:
-    """Copy a SQLite DB, redacting all known Flow tokens + prefix wildcard."""
-    shutil.copy2(src, dest)
-    if not tokens:
-        # Even with no known tokens, apply prefix wildcard
-        pass
+    """Copy a SQLite DB, redacting all known Flow tokens + prefix wildcard.
+
+    Steps:
+      1. Copy src → dest
+      2. Drop FTS virtual tables and all their shadow tables (_data, _idx,
+         _docsize, _config, _content, etc.) — they are derived data.
+      3. For each remaining regular table, do column-level REPLACE on TEXT cols.
+      4. VACUUM to clear free pages (old values from UPDATEs/DELETEs).
+      5. Byte-level grep for flow_oauth_ — if any hit, raise RedactError.
+    """
     import sqlite3
+
+    shutil.copy2(src, dest)
     conn = sqlite3.connect(str(dest))
     try:
-        conn.text_factory = str  # Use str to allow regex replacement
+        conn.text_factory = str
         cursor = conn.cursor()
+
+        # Step 2: Drop FTS virtual tables and their shadow tables
+        cursor.execute("SELECT name, type FROM sqlite_master WHERE type='table'")
+        all_tables = cursor.fetchall()
+        fts_tables_to_drop = []
+        for table_name, table_type in all_tables:
+            # FTS virtual tables have type='table' but are virtual
+            # Shadow tables have names like <base>_data, <base>_idx, etc.
+            if "_fts" in table_name.lower() or table_name.lower().endswith(
+                ("_data", "_idx", "_docsize", "_config", "_content", "_terms")
+            ):
+                # Check if it's an FTS-related table
+                if "_fts" in table_name.lower() or any(
+                    table_name.lower().startswith(ft.lower() + "_")
+                    for ft, _ in all_tables
+                    if "_fts" in ft.lower()
+                ):
+                    fts_tables_to_drop.append(table_name)
+
+        for table_name in fts_tables_to_drop:
+            try:
+                cursor.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+            except sqlite3.OperationalError:
+                # Some FTS tables can't be dropped individually; skip
+                pass
+
+        # Step 3: Column-level replacement on remaining regular tables
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = [r[0] for r in cursor.fetchall()]
-        for table in tables:
+        remaining_tables = [r[0] for r in cursor.fetchall()]
+        for table in remaining_tables:
             cursor.execute(f"PRAGMA table_info('{table}')")
             cols = cursor.fetchall()
             text_cols = []
@@ -95,44 +133,42 @@ def _redact_sqlite(src: Path, dest: Path, tokens: list[str]) -> None:
                     text_cols.append(col_name)
             if not text_cols:
                 continue
-            # Skip tables without rowid (WITHOUT ROWID, FTS virtual tables, etc.)
-            try:
-                cursor.execute(f"SELECT rowid, {', '.join(text_cols)} FROM '{table}' LIMIT 1")
-            except sqlite3.OperationalError as e:
-                if "rowid" in str(e).lower():
-                    # This table has no rowid (e.g. WITHOUT ROWID, FTS config) — skip it
-                    continue
-                raise
-            cursor.execute(f"SELECT rowid, {', '.join(text_cols)} FROM '{table}'")
-            rows = cursor.fetchall()
-            for row in rows:
-                rowid = row[0]
-                updates = {}
-                for i, col_name in enumerate(text_cols):
-                    val = row[i + 1]
-                    if val is None:
-                        continue
-                    if not isinstance(val, str):
-                        continue
-                    original = val
-                    # 1. Replace each known token
-                    for token in tokens:
-                        if token in val:
-                            val = val.replace(token, "***")
-                    # 2. Apply prefix wildcard
-                    val = redact_flow_prefix(val)
-                    if val != original:
-                        updates[col_name] = val
-                if updates:
-                    set_clause = ", ".join(f'"{k}" = ?' for k in updates)
-                    values = list(updates.values()) + [rowid]
+            # Use a safe UPDATE with REPLACE for each text column
+            for col_name in text_cols:
+                for token in tokens:
                     cursor.execute(
-                        f'UPDATE "{table}" SET {set_clause} WHERE rowid = ?',
-                        values,
+                        f'UPDATE "{table}" SET "{col_name}" = REPLACE("{col_name}", ?, ?)'
+                        f' WHERE "{col_name}" LIKE ?',
+                        (token, "***", f"%{token}%"),
                     )
+                # Apply prefix wildcard via Python-side scan + UPDATE
+                cursor.execute(f'SELECT rowid, "{col_name}" FROM "{table}"')
+                rows = cursor.fetchall()
+                for row in rows:
+                    rowid = row[0]
+                    val = row[1]
+                    if val is None or not isinstance(val, str):
+                        continue
+                    new_val = redact_flow_prefix(val)
+                    if new_val != val:
+                        cursor.execute(
+                            f'UPDATE "{table}" SET "{col_name}" = ? WHERE rowid = ?',
+                            (new_val, rowid),
+                        )
+
+        # Step 4: VACUUM to clear free pages
+        conn.commit()
+        cursor.execute("VACUUM")
         conn.commit()
     finally:
         conn.close()
+
+    # Step 5: Byte-level grep for flow_oauth_
+    raw = dest.read_bytes()
+    if b"flow_oauth_" in raw:
+        raise RedactError(
+            f"state.db redaction failed: flow_oauth_ found in {dest} after VACUUM"
+        )
 
 
 def _redact_file(src: Path, dest: Path, tokens: list[str]) -> None:
@@ -199,7 +235,18 @@ def archive(
         if candidate.exists():
             state_db_src = candidate
     if state_db_src:
-        _redact_file(state_db_src, adir / "state.db", _flow_tokens)
+        try:
+            _redact_file(state_db_src, adir / "state.db", _flow_tokens)
+        except RedactError as e:
+            # Redaction failed: don't archive this state.db, log error, add defect
+            log_event("error", task_id=task_id, run_id=run_id, msg=f"state.db redaction failed: {e}")
+            # Remove the partially-written file
+            redacted_path = adir / "state.db"
+            if redacted_path.exists():
+                redacted_path.unlink()
+            # Add defect to verdict
+            if verdict:
+                verdict.defects.append("[裁决器] 归档脱敏失败，state.db 未归档")
 
     # 3. inspect.json — redact sensitive env vars before writing (v2.1 §9 I6)
     if bundle.inspect:
