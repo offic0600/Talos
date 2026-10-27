@@ -415,8 +415,11 @@ def check_deliverables(
                     client.list_issue_attachments_excluding_uri_list(platform_id)
                 )
             except RuntimeError as e:
-                # Flow unreachable → defect (degraded), not problem
-                defects.append(f"Flow 附件验证不可达: {e}")
+                # Flow unreachable → defect (degraded), not problem.
+                # P1: Prefix with "[裁决器]" so downstream instances reading
+                # "Recent work" in context.md don't mistake this for a worker-side
+                # failure (which caused the httpx2 misdiagnosis in TALOS-VERIFY).
+                defects.append(f"[裁决器] 无法核对平台附件：{e}（不代表执行环境有问题）")
                 continue
 
             # E4: Match by file name — check both title and filename fields
@@ -428,7 +431,7 @@ def check_deliverables(
                     break
 
             if not matched_att:
-                problems.append(f"Flow 附件未找到: {file_name}")
+                problems.append(f"[裁决器] 平台附件未找到: {file_name}")
             else:
                 # E4 verified: record the artifact so E6 can list it in the summary
                 verified_artifacts_list.append({

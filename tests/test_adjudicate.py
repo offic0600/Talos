@@ -18,7 +18,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -983,5 +983,96 @@ class TestSelfReportedShaBranchMatching:
         result = _get_self_reported_sha(bundle, "talos/t_x")
         assert result is None, (
             f"Expected None when branch mismatches, got {result}"
+        )
+
+
+# ═══════════════════════════════════════════════════════════════
+# 5. P1: Adjudicator defect wording — "[裁决器]" prefix
+# ═══════════════════════════════════════════════════════════════
+
+
+class TestAdjudicatorDefectWording:
+    """P1: When the adjudicator fails to reach Flow, the defect must say
+    '[裁决器]' so downstream instances don't mistake it for a worker-side
+    failure (which caused the httpx2 misdiagnosis in TALOS-VERIFY).
+    """
+
+    def test_flow_unreachable_defect_has_adjudicator_prefix(self, tmp_path):
+        """Flow client init fails → defect starts with '[裁决器]'."""
+        ws = tmp_path / "workspace"
+        ws.mkdir()
+        spec_path = ws / "docs" / "spec.md"
+        spec_path.parent.mkdir(parents=True)
+        spec_path.write_text("# Spec\n\nContent.\n" * 20)
+
+        bundle = make_bundle(
+            tmp_path,
+            result_json={
+                "schema": 1,
+                "status": "done",
+                "summary": "Wrote spec.md",
+                "artifacts": [{"kind": "file", "path": "/work/docs/spec.md"}],
+            },
+            workspace_path=ws,
+        )
+        decl = make_decl(
+            artifacts=[ArtifactSpec(path="/work/docs/spec.md", min_bytes=100)],
+            deliverables=[DeliverableSpec(kind="platform_attachment", path="/work/docs/spec.md")],
+            verification=VerificationSpec(required=False, source="none"),
+        )
+
+        with patch("talos.executor.adjudicate.FlowClient") as mock_fc:
+            mock_instance = mock_fc.return_value
+            mock_instance.list_issue_attachments_excluding_uri_list = AsyncMock(
+                side_effect=RuntimeError("No module named 'httpx2'")
+            )
+
+            verdict = adjudicate("t_test", 1, bundle, decl, platform_id="XN3RJ-TEST")
+
+        assert verdict.status == "degraded"
+        assert len(verdict.defects) > 0
+        assert verdict.defects[0].startswith("[裁决器]"), (
+            f"Defect must start with '[裁决器]', got: {verdict.defects[0]}"
+        )
+        assert "不代表执行环境有问题" in verdict.defects[0], (
+            f"Defect must clarify it's not a worker issue, got: {verdict.defects[0]}"
+        )
+
+    def test_attachment_not_found_problem_has_adjudicator_prefix(self, tmp_path, monkeypatch):
+        """Flow reachable but attachment missing → problem starts with '[裁决器]'."""
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+        ws = tmp_path / "workspace"
+        ws.mkdir()
+        spec_path = ws / "docs" / "spec.md"
+        spec_path.parent.mkdir(parents=True)
+        spec_path.write_text("# Spec\n\nContent.\n" * 20)
+
+        bundle = make_bundle(
+            tmp_path,
+            result_json={
+                "schema": 1,
+                "status": "done",
+                "summary": "Wrote spec.md",
+                "artifacts": [{"kind": "file", "path": "/work/docs/spec.md"}],
+            },
+            workspace_path=ws,
+        )
+        decl = make_decl(
+            artifacts=[ArtifactSpec(path="/work/docs/spec.md", min_bytes=100)],
+            deliverables=[DeliverableSpec(kind="platform_attachment", path="/work/docs/spec.md")],
+            verification=VerificationSpec(required=False, source="none"),
+        )
+
+        with patch("talos.executor.adjudicate.FlowClient") as mock_fc:
+            mock_instance = mock_fc.return_value
+            # Flow is reachable, but returns empty attachment list
+            mock_instance.list_issue_attachments_excluding_uri_list = AsyncMock(return_value=[])
+
+            verdict = adjudicate("t_test", 1, bundle, decl, platform_id="XN3RJ-TEST")
+
+        assert verdict.status == "unmet"
+        assert len(verdict.problems) > 0
+        assert verdict.problems[0].startswith("[裁决器]"), (
+            f"Problem must start with '[裁决器]', got: {verdict.problems[0]}"
         )
 

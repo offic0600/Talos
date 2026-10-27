@@ -90,5 +90,5 @@ class TestE4FlowClientIntegration:
             )
 
         assert not problems, "Flow unreachable should not be a problem"
-        assert any("Flow" in d or "不可达" in d for d in defects), \
+        assert any("Flow" in d or "不可达" in d or "裁决器" in d for d in defects), \
             "Flow unreachable should produce a defect"
