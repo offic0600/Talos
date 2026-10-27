@@ -27,6 +27,8 @@ TALOS_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(TALOS_ROOT))
 sys.path.insert(0, str(Path.home() / ".hermes" / "hermes-agent"))
 
+from talos.executor.constants import WORKER_IMAGE
+
 TALOS_HOME = Path(os.environ.get("TALOS_HOME", str(Path.home() / ".hermes" / "talos")))
 PILOT_REPO = "https://gitlab.example.com/group/project.git"
 
@@ -34,8 +36,14 @@ PILOT_REPO = "https://gitlab.example.com/group/project.git"
 _DOCKER_OK = subprocess.run(
     ["docker", "info"], capture_output=True, timeout=10
 ).returncode == 0
+# Also skip if the configured worker image is missing.
+_IMAGE_OK = subprocess.run(
+    ["docker", "image", "inspect", WORKER_IMAGE], capture_output=True, timeout=10
+).returncode == 0
 _skip_no_docker = pytest.mark.skipif(
     not _DOCKER_OK, reason="Docker daemon not available — required for container simulation"
+) or pytest.mark.skipif(
+    not _IMAGE_OK, reason=f"镜像 {WORKER_IMAGE} 不存在，需先构建"
 )
 
 
@@ -105,7 +113,7 @@ def _simulate_container(tid, run_id, result_json=None, work_files=None):
     cname = f"hermes-worker-{tid}-{run_id}"
     r = subprocess.run(
         ["docker", "run", "-d", "--name", cname, "--entrypoint", "sh",
-         "hermes-worker:latest", "-c", "mkdir -p /task/out /work && sleep 600"],
+         WORKER_IMAGE, "-c", "mkdir -p /task/out /work && sleep 600"],
         capture_output=True, text=True, timeout=60
     )
     if r.returncode != 0:
