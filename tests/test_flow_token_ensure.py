@@ -59,17 +59,19 @@ def test_refresh_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr("talos.flow.token._acquire_fence", AsyncMock(return_value=42))
     monkeypatch.setattr("talos.flow.token._release_fence", MagicMock())
 
-    # Mock invalidate
-    monkeypatch.setattr("talos.flow.token._invalidate_cache", AsyncMock(return_value=True))
-
-    # Mock Flow client — simulates SDK writing a refreshed token
-    async def mock_trigger():
+    # Mock the combined invalidate+trigger call
+    async def mock_invalidate_and_trigger():
         new_data = json.loads(token_path.read_text())
-        new_data["expires_at"] = time.time() + 3600
+        new_data["expires_at"] = time.time() + 3600  # must be in the future
         new_data["access_token"] = "new_fake_access_token"
         token_path.write_text(json.dumps(new_data))
 
-    monkeypatch.setattr("talos.flow.token._trigger_flow_request", mock_trigger)
+    # Patch both _invalidate_cache and _trigger_flow_request since they're
+    # called together in one asyncio.run
+    async def mock_invalidate():
+        pass
+    monkeypatch.setattr("talos.flow.token._invalidate_cache", mock_invalidate)
+    monkeypatch.setattr("talos.flow.token._trigger_flow_request", mock_invalidate_and_trigger)
 
     from talos.flow.token import ensure_flow_token_fresh
     result = ensure_flow_token_fresh(600)
@@ -108,10 +110,48 @@ def test_refresh_fails(tmp_path, monkeypatch):
 
     monkeypatch.setattr("talos.flow.token._acquire_fence", AsyncMock(return_value=42))
     monkeypatch.setattr("talos.flow.token._release_fence", MagicMock())
-    monkeypatch.setattr("talos.flow.token._invalidate_cache", AsyncMock(return_value=True))
+    async def mock_invalidate(): pass
+    monkeypatch.setattr("talos.flow.token._invalidate_cache", mock_invalidate)
 
     async def mock_trigger():
         raise RuntimeError("refresh failed: 400")
+
+    monkeypatch.setattr("talos.flow.token._trigger_flow_request", mock_trigger)
+
+    logged = []
+    def mock_log_fn(kind, **kw):
+        logged.append((kind, kw))
+
+    from talos.flow.token import ensure_flow_token_fresh
+    result = ensure_flow_token_fresh(600, log_fn=mock_log_fn)
+
+    assert result is False
+    assert any(e[0] == "flow_token_refresh_failed" for e in logged)
+
+
+def test_refresh_writes_past_expiry_fails(tmp_path, monkeypatch):
+    """SDK writes a new file but expires_at is still in the past → fail.
+
+    This catches the case where the SDK didn't actually refresh but rewrote
+    the file (e.g. pre-expired value propagated). The success check must
+    require expires_at > now, not just > old_expires.
+    """
+    token_path = tmp_path / "mcp-tokens" / "flow.json"
+    _write_token(token_path, time.time() + 300)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    monkeypatch.setattr("talos.flow.token._acquire_fence", AsyncMock(return_value=42))
+    monkeypatch.setattr("talos.flow.token._release_fence", MagicMock())
+    async def mock_invalidate(): pass
+    monkeypatch.setattr("talos.flow.token._invalidate_cache", mock_invalidate)
+
+    async def mock_trigger():
+        # SDK "refreshes" but writes expires_at that's still in the past
+        # (e.g. based on the pre-expired timestamp)
+        new_data = json.loads(token_path.read_text())
+        new_data["expires_at"] = time.time() - 100  # still expired!
+        new_data["access_token"] = "different_token"
+        token_path.write_text(json.dumps(new_data))
 
     monkeypatch.setattr("talos.flow.token._trigger_flow_request", mock_trigger)
 
@@ -143,11 +183,12 @@ def test_preserves_other_fields(tmp_path, monkeypatch):
     monkeypatch.setattr("talos.flow.token._acquire_fence", AsyncMock(return_value=42))
     monkeypatch.setattr("talos.flow.token._release_fence", MagicMock())
     monkeypatch.setattr("talos.flow.token._atomic_write_json", mock_atomic_write)
-    monkeypatch.setattr("talos.flow.token._invalidate_cache", AsyncMock(return_value=True))
+    async def mock_invalidate(): pass
+    monkeypatch.setattr("talos.flow.token._invalidate_cache", mock_invalidate)
 
     async def mock_trigger():
         new_data = json.loads(token_path.read_text())
-        new_data["expires_at"] = time.time() + 3600
+        new_data["expires_at"] = time.time() + 3600  # must be in the future
         token_path.write_text(json.dumps(new_data))
 
     monkeypatch.setattr("talos.flow.token._trigger_flow_request", mock_trigger)

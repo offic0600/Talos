@@ -165,7 +165,7 @@ def ensure_flow_token_fresh(
     old_expires = data.get("expires_at", 0)
     old_sha = _sha256(path)
 
-    # Step 2: acquire fence
+    # Step 2: acquire fence (to serialize with other processes)
     try:
         fd = asyncio.run(_acquire_fence(path))
     except Exception as e:
@@ -194,42 +194,48 @@ def ensure_flow_token_fresh(
                    msg=f"pre-expire write failed: {e}")
             return False
 
-        # Step 5: invalidate SDK cache so it reloads from disk
-        try:
-            asyncio.run(_invalidate_cache())
-        except Exception:
-            pass  # best-effort; SDK may still reload on next request
+    finally:
+        # Release fence BEFORE triggering refresh — the SDK's _refresh_token
+        # also acquires the same fence; if we hold it, SDK times out after 60s.
+        _release_fence(fd)
 
-        # Step 6: send read-only request — triggers SDK refresh
-        try:
-            asyncio.run(_trigger_flow_request())
-        except Exception as e:
-            log_fn("flow_token_refresh_failed",
-                   msg=f"Flow request failed (refresh may not have occurred): {e}")
-            # Step 7 check still runs — SDK might have refreshed before the error
-            # (e.g. the request itself triggered refresh but then failed for
-            # another reason)
+    # Steps 5+6: invalidate SDK cache AND send read-only request
+    # in the SAME event loop — the SDK provider's async state
+    # (locks, http connections) breaks across separate asyncio.run calls.
+    # The SDK will acquire the refresh fence itself during _refresh_token.
+    trigger_error = None
+    try:
+        async def _invalidate_and_trigger():
+            await _invalidate_cache()
+            await _trigger_flow_request()
+        asyncio.run(_invalidate_and_trigger())
+    except Exception as e:
+        trigger_error = e
+        # SDK might have refreshed before the error (e.g. the request
+        # triggered refresh but then failed for another reason)
 
-        # Step 7: verify refresh succeeded
-        new_data = _read_token(path)
-        if new_data is None:
-            log_fn("flow_token_refresh_failed",
-                   msg="flow.json unreadable after refresh attempt")
-            return False
-
-        new_expires = new_data.get("expires_at", 0)
-        new_sha = _sha256(path)
-
-        if new_expires > old_expires and new_sha != old_sha:
-            return True
-
+    # Step 7: verify refresh succeeded
+    # Success requires: new expires_at is in the future (not just > old_expires,
+    # which could be a pre-expired value) AND sha256 changed.
+    new_data = _read_token(path)
+    if new_data is None:
         log_fn("flow_token_refresh_failed",
-               msg="expires_at or sha256 did not change after refresh attempt; "
-                   "需要人工执行 hermes mcp reauth flow",
-               extra={"old_expires_at": old_expires,
-                      "new_expires_at": new_expires,
-                      "sha_changed": new_sha != old_sha})
+               msg="flow.json unreadable after refresh attempt")
         return False
 
-    finally:
-        _release_fence(fd)
+    new_expires = new_data.get("expires_at", 0)
+    new_sha = _sha256(path)
+    now = time.time()
+
+    if new_expires > now and new_sha != old_sha:
+        return True
+
+    log_fn("flow_token_refresh_failed",
+           msg="expires_at not in the future or sha256 unchanged after refresh attempt; "
+               "需要人工执行 hermes mcp reauth flow",
+           extra={"old_expires_at": old_expires,
+                  "new_expires_at": new_expires,
+                  "now": now,
+                  "sha_changed": new_sha != old_sha,
+                  "trigger_error": str(trigger_error) if trigger_error else None})
+    return False
