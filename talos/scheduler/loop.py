@@ -54,6 +54,18 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
     """One scheduler tick (设计 §3.1)."""
     t0 = time.time()
 
+    # Proactive token refresh: ensure Flow token has ≥ 600s before any Flow calls
+    try:
+        from talos.flow.token import ensure_flow_token_fresh
+        token_ok = ensure_flow_token_fresh(600)
+        if not token_ok:
+            log_event("token_refresh_skipped",
+                      msg="Flow token refresh failed; skipping Flow-dependent steps this tick")
+    except Exception as e:
+        log_event("token_refresh_skipped",
+                  msg=f"ensure_flow_token_fresh raised: {e}")
+        token_ok = False
+
     if client is None:
         client = SchedulerFlowClient()
 

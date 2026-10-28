@@ -98,12 +98,15 @@ def _refresh_flow_token() -> dict | None:
 def check_flow_token_expiry(decl, token_data: dict) -> dict:
     """Check Flow token validity before dispatching a platform-credential task.
 
+    Uses ensure_flow_token_fresh() for proactive refresh — pre-expires the
+    local cache to trigger SDK refresh while the server-side access token
+    is still valid (the refresh token only works before expiry).
+
     Three cases:
     1. remaining >= task_max_runtime + 300s → dispatch (OK)
-    2. token expired (remaining <= 0) → try refresh, only dispatch if expires_at changed
-    3. 0 < remaining < required → don't dispatch, log token_wait, retry next tick
-
-    Also rejects tasks where task_max_runtime > 2700s (45min) as declaration errors.
+    2. remaining < required → try proactive refresh via ensure_flow_token_fresh;
+       if it succeeds, re-check and dispatch; if it fails, raise TokenExpiryError
+    3. task_max_runtime > 2700s → declaration error, reject
 
     Returns the (possibly refreshed) token_data dict.
     Raises TokenExpiryError if the token cannot be used for this task.
@@ -138,26 +141,37 @@ def check_flow_token_expiry(decl, token_data: dict) -> dict:
     if remaining > required_remaining:
         return token_data
 
-    # Case 2: token expired → try refresh
-    if remaining <= 0:
-        log_event("token_refresh_needed",
-                  extra={"remaining_s": int(remaining), "required_s": required_remaining})
-        refreshed = _refresh_flow_token()
-        if refreshed and refreshed.get("expires_at", 0) > expires_at:
-            return refreshed
+    # Case 2: insufficient → proactive refresh
+    log_event("token_refresh_needed",
+              extra={"remaining_s": int(remaining), "required_s": required_remaining})
+
+    from talos.flow.token import ensure_flow_token_fresh
+    refresh_ok = ensure_flow_token_fresh(required_remaining)
+
+    if not refresh_ok:
+        # Refresh failed — "not enough" becomes the fallback error
         raise TokenExpiryError(
-            f"令牌已过期（剩余 {int(remaining)}s），刷新失败，不派发此任务"
+            f"令牌剩余时间不足（剩余 {int(remaining)}s < 需要 {required_remaining}s），"
+            f"主动续期失败，不派发此任务。需要人工执行 hermes mcp reauth flow"
         )
 
-    # Case 3: not expired but insufficient → don't dispatch, wait for next tick
-    log_event("token_wait",
-              extra={"remaining_s": int(remaining), "required_s": required_remaining},
-              msg=f"令牌未过期但剩余时间不足（剩余 {int(remaining)}s < 需要 {required_remaining}s），"
-                  f"不派发，等待下一轮")
-    raise TokenExpiryError(
-        f"令牌未过期但剩余时间不足（剩余 {int(remaining)}s < 需要 {required_remaining}s），"
-        f"不派发，等待下一轮"
-    )
+    # Re-read token data after successful refresh
+    import json as _json
+    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
+    token_path = os.path.join(hermes_home, "mcp-tokens", "flow.json")
+    try:
+        with open(token_path) as f:
+            refreshed_data = _json.load(f)
+        refreshed_remaining = refreshed_data.get("expires_at", 0) - time.time()
+        if refreshed_remaining > required_remaining:
+            return refreshed_data
+        # Refresh reported success but still not enough — treat as wait
+        raise TokenExpiryError(
+            f"令牌续期后剩余 {int(refreshed_remaining)}s 仍不足 {required_remaining}s，"
+            f"不派发，等待下一轮"
+        )
+    except (OSError, _json.JSONDecodeError) as e:
+        raise TokenExpiryError(f"续期后重读令牌文件失败: {e}")
 
 
 def _extract_bindings(body: str) -> dict[str, str]:

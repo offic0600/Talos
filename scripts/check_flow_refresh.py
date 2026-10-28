@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
 """Manual check script: verify Flow token refresh works.
 
-This script is NOT part of pytest. Run it by hand ONLY when the host's
-Flow token is already expired (or close to expiry):
+This script is NOT part of pytest. Run it by hand:
 
     python3 scripts/check_flow_refresh.py
+    python3 scripts/check_flow_refresh.py --min-remaining 3600
 
 What it does:
-  1. Read ~/.hermes/mcp-tokens/flow.json, record current expires_at.
-  2. If the token has NOT expired, exit with a message saying so —
-     this script only runs when the token is actually expired.
-  3. If expired, use the scheduler's Flow client to send a read-only
-     request (get_workspace), which triggers the MCP OAuth layer to
-     refresh the token automatically.
-  4. Re-read flow.json, check if expires_at changed to a newer value.
-  5. Print the result (old vs new expires_at, whether it changed).
+  1. Calls ensure_flow_token_fresh(min_remaining) which:
+     - If token has enough remaining time, returns immediately.
+     - If not, acquires refresh fence, pre-expires the local cache,
+       triggers a read-only Flow request to make the SDK refresh,
+       then verifies expires_at changed.
+  2. Prints the before/after expires_at, mtime, sha256, and result.
 
-This script writes to the host's flow.json (via the OAuth client's
-refresh mechanism). It does NOT print token values.
+This script writes to the host's flow.json (via the SDK's refresh
+mechanism). It does NOT print token values.
 """
 import sys
 import os
 import json
 import time
+import hashlib
+import argparse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -32,57 +32,75 @@ os.environ.setdefault("HERMES_KANBAN_DB", str(Path.home() / ".hermes" / "kanban"
 os.environ.setdefault("HERMES_HOME", str(Path.home() / ".hermes"))
 
 
-def main():
-    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-    token_path = os.path.join(hermes_home, "mcp-tokens", "flow.json")
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    if not os.path.exists(token_path):
+
+def _stat(path: Path) -> dict:
+    import stat as st_module
+    data = json.loads(path.read_text())
+    return {
+        "expires_at": data.get("expires_at", 0),
+        "remaining_s": int(data.get("expires_at", 0) - time.time()),
+        "mtime": path.stat().st_mtime,
+        "sha256": _sha256(path),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Check/refresh Flow token")
+    parser.add_argument("--min-remaining", type=int, default=0,
+                        help="Minimum remaining seconds required (default: 0 = only if expired)")
+    args = parser.parse_args()
+
+    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
+    token_path = Path(hermes_home) / "mcp-tokens" / "flow.json"
+
+    if not token_path.exists():
         print(f"ERROR: token file not found: {token_path}")
         sys.exit(1)
 
-    with open(token_path) as f:
-        token_data = json.load(f)
-
-    old_expires = token_data.get("expires_at", 0)
-    now = time.time()
-    remaining = old_expires - now
-
+    before = _stat(token_path)
     print(f"Token file: {token_path}")
-    print(f"Old expires_at: {old_expires}")
-    print(f"Remaining: {int(remaining)}s ({int(remaining / 60)} min)")
+    print(f"Before:")
+    print(f"  expires_at: {before['expires_at']}")
+    print(f"  remaining:  {before['remaining_s']}s ({before['remaining_s'] // 60} min)")
+    print(f"  mtime:      {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(before['mtime']))}")
+    print(f"  sha256:     {before['sha256'][:16]}...")
+    print()
 
-    if remaining > 0:
-        print(f"Token has NOT expired (remaining={int(remaining)}s).")
-        print("This script only runs when the token is actually expired.")
-        print("To test refresh anyway, wait for the token to expire, then re-run.")
-        sys.exit(0)
+    min_remaining = args.min_remaining
+    if min_remaining == 0:
+        # Default: only refresh if already expired
+        if before["remaining_s"] > 0:
+            print(f"Token has {before['remaining_s']}s remaining (not expired).")
+            print("Use --min-remaining N to force refresh when remaining < N seconds.")
+            sys.exit(0)
+        min_remaining = 1  # need at least 1s
 
-    print("\nToken is expired. Sending read-only request via Flow client...")
-    print("(This triggers the MCP OAuth layer to refresh the token.)\n")
+    print(f"Calling ensure_flow_token_fresh(min_remaining={min_remaining})...")
+    print()
 
-    # Import here so the env vars are set first
-    from talos.executor.spawn import _refresh_flow_token
+    from talos.flow.token import ensure_flow_token_fresh
+    result = ensure_flow_token_fresh(min_remaining)
 
-    result = _refresh_flow_token()
+    after = _stat(token_path)
+    print(f"After:")
+    print(f"  expires_at: {after['expires_at']}")
+    print(f"  remaining:  {after['remaining_s']}s ({after['remaining_s'] // 60} min)")
+    print(f"  mtime:      {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(after['mtime']))}")
+    print(f"  sha256:     {after['sha256'][:16]}...")
+    print()
 
-    if result is None:
-        print("RESULT: Refresh FAILED — _refresh_flow_token returned None.")
-        print("Possible causes:")
-        print("  - refresh_token expired on server side (HTTP 400)")
-        print("  - OAuth client needs interactive re-authorization")
-        print("  - Network error")
-        sys.exit(1)
-
-    new_expires = result.get("expires_at", 0)
-    new_remaining = new_expires - time.time()
-
-    print(f"New expires_at: {new_expires}")
-    print(f"New remaining: {int(new_remaining)}s ({int(new_remaining / 60)} min)")
-
-    if new_expires > old_expires:
-        print("\n✅ Refresh SUCCEEDED — expires_at changed to a newer value.")
+    if result:
+        print("✅ Refresh SUCCEEDED — token is fresh enough.")
+        if after["expires_at"] > before["expires_at"]:
+            print(f"   expires_at changed: {before['expires_at']} → {after['expires_at']}")
+        if after["sha256"] != before["sha256"]:
+            print(f"   sha256 changed: {before['sha256'][:16]}... → {after['sha256'][:16]}...")
     else:
-        print("\n❌ Refresh FAILED — expires_at did not change.")
+        print("❌ Refresh FAILED — token is NOT fresh enough.")
+        print("   需要人工执行: hermes mcp reauth flow")
         sys.exit(1)
 
 
