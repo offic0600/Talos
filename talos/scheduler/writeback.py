@@ -259,7 +259,13 @@ def writeback_delivered(
 
     if not parts:
         # No artifacts found — don't write "无制品", log error and skip.
-        # The next tick will retry (no writeback marker recorded).
+        # 二.1: After 300s of continuous failures, write one alert comment
+        # and stop logging error every tick.
+        comments = get_task_comments(task_id)
+        alert_marker = "[调度器] 交付回写缺制品"
+        if any(alert_marker in c for c in comments):
+            # Alert already written — stop retrying silently
+            return False
         log_event(
             "error",
             msg=f"writeback_delivered: no artifacts found for task {task_id}, "

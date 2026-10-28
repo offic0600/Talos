@@ -1084,6 +1084,46 @@ def _check_delivered(client: SchedulerFlowClient) -> None:
                             missing.append(t["task_id"])
 
                     if missing:
+                        # 二.1: check if alert already written for this requirement
+                        from talos.scheduler.board import get_task_comments as _get_comments
+                        _task_id_for_alert = tasks[0]["task_id"]
+                        _existing_comments = _get_comments(_task_id_for_alert)
+                        _alert_marker = "[调度器] 交付回写缺制品"
+                        if any(_alert_marker in c for c in _existing_comments):
+                            # Alert already written — skip silently
+                            continue
+                        # Check if 300s have passed since first failure
+                        # First failure time = earliest task completion time
+                        _first_done_ts = None
+                        for t in tasks:
+                            if t["status"] == "archived":
+                                continue
+                            _tconn = _connect()
+                            _r = _tconn.execute(
+                                "SELECT ended_at FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
+                                "ORDER BY ended_at ASC LIMIT 1",
+                                (t["task_id"],)
+                            ).fetchone()
+                            _tconn.close()
+                            if _r and _r["ended_at"]:
+                                if _first_done_ts is None or _r["ended_at"] < _first_done_ts:
+                                    _first_done_ts = _r["ended_at"]
+                        if _first_done_ts is not None:
+                            _elapsed = time.time() - _first_done_ts
+                            if _elapsed >= 300:
+                                # Write alert comment and stop retrying
+                                from hermes_cli.kanban_db import add_comment as _add_comment
+                                _alert_body = "[调度器] 交付回写缺制品，需人工核对"
+                                try:
+                                    _aconn = _connect()
+                                    _add_comment(_aconn, _task_id_for_alert,
+                                                 SCHEDULER_AUTHOR, _alert_body)
+                                    _aconn.close()
+                                    log_event("warn", platform_id=pid,
+                                              msg=f"writeback_delivered: alert written for missing artifacts after {int(_elapsed)}s")
+                                except Exception as ae:
+                                    log_event("error", msg=f"failed to write delivered alert: {ae}")
+                                continue
                         log_event(
                             "error",
                             msg=f"writeback_delivered: tasks with no artifacts in summary: {missing}, "
