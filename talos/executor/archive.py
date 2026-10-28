@@ -94,7 +94,20 @@ def _redact_sqlite(src: Path, dest: Path, tokens: list[str]) -> None:
         conn.text_factory = str
         cursor = conn.cursor()
 
-        # Step 2: Drop FTS virtual tables and their shadow tables
+        # Step 2: Drop FTS triggers FIRST, then FTS virtual tables + shadow tables
+        # Triggers that reference FTS tables must be dropped before the FTS tables
+        # themselves, otherwise UPDATE on the base table fires triggers that try
+        # to INSERT into already-dropped FTS tables → OperationalError.
+        cursor.execute("SELECT name, type, sql FROM sqlite_master WHERE type='trigger'")
+        all_triggers = cursor.fetchall()
+        fts_trigger_names = []
+        for trig_name, _, trig_sql in all_triggers:
+            if trig_sql and "_fts" in trig_sql.lower():
+                fts_trigger_names.append(trig_name)
+        for trig_name in fts_trigger_names:
+            cursor.execute(f'DROP TRIGGER IF EXISTS "{trig_name}"')
+
+        # Now drop FTS virtual tables and their shadow tables
         cursor.execute("SELECT name, type FROM sqlite_master WHERE type='table'")
         all_tables = cursor.fetchall()
         fts_tables_to_drop = []
