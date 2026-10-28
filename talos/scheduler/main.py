@@ -6,6 +6,7 @@ Self-check items:
   3. Model config available (hard fail)
   4. Flow reachable (warn)
   5. Team key exists (hard fail, list_teams finds exactly one)
+  6. Deploy script sha256 matches repo (warn)
 """
 from __future__ import annotations
 
@@ -116,6 +117,24 @@ def self_check() -> bool:
                 ok = False
         except Exception as e:
             print(f"[talos-scheduler] self-check (5/5) team key: WARN — cannot verify (Flow unreachable): {e}")
+
+    # 6. Deploy script sha256 matches repo (warn only)
+    import hashlib
+    from pathlib import Path
+    deployed = TALOS_HOME / "run-scheduler.sh"
+    repo_script = Path(os.environ.get("TALOS_REPO_DIR", str(Path(__file__).resolve().parent.parent.parent))) / "deploy" / "run-scheduler.sh"
+    try:
+        if deployed.exists() and repo_script.exists():
+            d_sha = hashlib.sha256(deployed.read_bytes()).hexdigest()
+            r_sha = hashlib.sha256(repo_script.read_bytes()).hexdigest()
+            if d_sha == r_sha:
+                print(f"[talos-scheduler] self-check (6/6) deploy script sha256: OK (match)")
+            else:
+                print(f"[talos-scheduler] self-check (6/6) deploy script sha256: WARN — deployed ({d_sha[:8]}) differs from repo ({r_sha[:8]})")
+        else:
+            print(f"[talos-scheduler] self-check (6/6) deploy script sha256: WARN — script not found")
+    except Exception as e:
+        print(f"[talos-scheduler] self-check (6/6) deploy script sha256: WARN — {e}")
 
     return ok
 
