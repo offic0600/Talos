@@ -1,6 +1,7 @@
 #!/bin/bash
 # launchd ExecStart wrapper for the Talos scheduler.
 # Sources talos.env + .env, sets PATH, and runs unbuffered Python.
+# Supports TALOS_REPO_DIR env var (set by launchd plist).
 
 set -euo pipefail
 
@@ -16,9 +17,20 @@ fi
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Docker.app/Contents/Resources/bin
 
 # Resolve repo + hermes-agent paths
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_DIR="${TALOS_REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 HERMES_AGENT="${HERMES_HOME:-$HOME/.hermes}/hermes-agent"
 export PYTHONPATH="${REPO_DIR}:${HERMES_AGENT}"
+
+# Self-check: warn if this script differs from the repo copy
+SCRIPT_SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+SCRIPT_REPO="${REPO_DIR}/deploy/run-scheduler.sh"
+if [ "$SCRIPT_SELF" != "$SCRIPT_REPO" ] && [ -f "$SCRIPT_REPO" ]; then
+    SELF_SHA=$(shasum -a 256 "$SCRIPT_SELF" | cut -d' ' -f1)
+    REPO_SHA=$(shasum -a 256 "$SCRIPT_REPO" | cut -d' ' -f1)
+    if [ "$SELF_SHA" != "$REPO_SHA" ]; then
+        echo "[WARN] run-scheduler.sh: deployed copy ($SELF_SHA) differs from repo ($REPO_SHA)" >&2
+    fi
+fi
 
 # Unbuffered stdout/stderr
 export PYTHONUNBUFFERED=1
