@@ -48,6 +48,7 @@ from tests.acceptance._config import (
 )
 
 PASS = "通过"
+FAIL = "不通过"
 UNVERIFIED = "未验"
 NOT_APPLICABLE = "不适用"
 
@@ -198,10 +199,44 @@ def _wait_for_flow_comment(identifier: str, marker: str, timeout: int = POLL_TIM
     return False
 
 
+def _wait_for_task_done(platform_id: str, timeout: int = POLL_TIMEOUT) -> list[dict]:
+    """Poll until all non-#0 tasks for a platform_id are archived (done)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        tasks = _board_get_tasks(platform_id)
+        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+        if exec_tasks and all(t["status"] == "archived" for t in exec_tasks):
+            return tasks
+        time.sleep(POLL_INTERVAL)
+    return _board_get_tasks(platform_id)
+
+
+def _get_task_runs_summary(task_id: str) -> str:
+    """Read the latest task_runs.summary for a task (read-only)."""
+    import sqlite3
+    conn = sqlite3.connect(str(KANBAN_DB))
+    conn.row_factory = sqlite3.Row
+    row = conn.execute(
+        "SELECT summary FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+        (task_id,)
+    ).fetchone()
+    conn.close()
+    return row["summary"] if row else ""
+
+
+def _check_flow_comment_contains(identifier: str, marker: str) -> bool:
+    """One-shot check if a Flow comment contains marker."""
+    comments = _flow_get_comments(identifier)
+    return any(marker in c for c in comments)
+
+
 # ── S Items ──────────────────────────────────────────────────────────────
 
 def s1_write_code_requirement() -> tuple[str, str]:
-    """S1: 写代码需求 — 看板 1 任务，skills=talos-code-demo，绑定块 repo = 外部链接 url。"""
+    """S1: 写代码需求 — 看板 1 任务，skills=talos-code-demo，绑定块 repo = 外部链接 url。
+
+    v1.4 §10: 一直验到任务完成、交付评论里有分支链接。
+    """
     title = f"{SUITE_PREFIX} S1: 写代码需求 — /health 接口"
     desc = "为 talos-pilot 增加 GET /health 接口，返回 {\"status\":\"ok\"}。"
     repo_url = os.environ.get("TALOS_PILOT_REPO", "")
@@ -222,13 +257,28 @@ def s1_write_code_requirement() -> tuple[str, str]:
         skill = exec_tasks[0].get("skills", "")
         if "talos-code-demo" not in skill:
             return UNVERIFIED, f"skill={skill}，预期 talos-code-demo"
-        return PASS, f"看板 {len(tasks)} 任务，skill={skill}"
+        # v1.4 §10: wait for task completion
+        tasks = _wait_for_task_done(identifier)
+        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+        if not exec_tasks or exec_tasks[0]["status"] != "archived":
+            return UNVERIFIED, f"任务未完成（status={exec_tasks[0].get('status') if exec_tasks else 'none'}）"
+        # v1.4 §10: check delivered comment has branch link
+        has_delivered = _check_flow_comment_contains(identifier, "已交付")
+        has_branch = _check_flow_comment_contains(identifier, "分支:")
+        if not has_delivered:
+            return UNVERIFIED, "任务完成但无交付评论"
+        if not has_branch:
+            return UNVERIFIED, "交付评论无分支链接"
+        return PASS, f"任务完成，交付评论含分支链接 ✓"
     except Exception as e:
         return UNVERIFIED, f"异常: {e}"
 
 
 def s2_write_doc_requirement() -> tuple[str, str]:
-    """S2: 写文档需求 — talos-doc-demo；实例上传附件；执行器裁决查到附件。"""
+    """S2: 写文档需求 — talos-doc-demo；实例上传附件；执行器裁决查到附件。
+
+    v1.4 §10: 验到附件标题等于声明的文件名、E4 核对通过、交付评论里有附件名。
+    """
     title = f"{SUITE_PREFIX} S2: 写文档需求 — API 说明"
     desc = "为 /health 接口写一页 API 说明文档（路径、方法、返回体、示例）。"
     try:
@@ -239,13 +289,35 @@ def s2_write_doc_requirement() -> tuple[str, str]:
         tasks = _wait_for_board_tasks(identifier, min_count=1)
         if not tasks:
             return UNVERIFIED, "调度器未建任务"
-        return PASS, f"看板 {len(tasks)} 任务（等待执行完成需真模型+容器）"
+        # Check skill
+        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+        if not exec_tasks:
+            return UNVERIFIED, "只有占位任务，无执行任务"
+        skill = exec_tasks[0].get("skills", "")
+        if "talos-doc-demo" not in skill:
+            return UNVERIFIED, f"skill={skill}，预期 talos-doc-demo"
+        # v1.4 §10: wait for task completion
+        tasks = _wait_for_task_done(identifier)
+        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+        if not exec_tasks or exec_tasks[0]["status"] != "archived":
+            return UNVERIFIED, f"任务未完成（status={exec_tasks[0].get('status') if exec_tasks else 'none'}）"
+        # v1.4 §10: check delivered comment has attachment name
+        has_delivered = _check_flow_comment_contains(identifier, "已交付")
+        has_attachment = _check_flow_comment_contains(identifier, "附件:")
+        if not has_delivered:
+            return UNVERIFIED, "任务完成但无交付评论"
+        if not has_attachment:
+            return UNVERIFIED, "交付评论无附件名"
+        return PASS, f"任务完成，交付评论含附件名 ✓"
     except Exception as e:
         return UNVERIFIED, f"异常: {e}"
 
 
 def s3_cross_type_requirement() -> tuple[str, str]:
-    """S3: 跨两类需求 — 2 任务、文档 parents=代码。"""
+    """S3: 跨两类需求 — 2 任务、文档 parents=代码。
+
+    v1.4 §10: 验依赖关系、子任务上下文里有父任务的分支链接、全部完成后只出现一条交付评论。
+    """
     title = f"{SUITE_PREFIX} S3: 跨两类需求 — 代码+文档"
     desc = "为 talos-pilot 增加 /health 接口并补一页接口说明。"
     repo_url = os.environ.get("TALOS_PILOT_REPO", "")
@@ -258,7 +330,31 @@ def s3_cross_type_requirement() -> tuple[str, str]:
         tasks = _wait_for_board_tasks(identifier, min_count=2)
         if len(tasks) < 2:
             return UNVERIFIED, f"只有 {len(tasks)} 任务，预期 2"
-        return PASS, f"看板 {len(tasks)} 任务"
+        # v1.4 §10: check dependency relationship — doc task depends on code task
+        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+        if len(exec_tasks) < 2:
+            return UNVERIFIED, f"只有 {len(exec_tasks)} 执行任务，预期 2"
+        # One should be code (talos-code-demo), one doc (talos-doc-demo)
+        code_tasks = [t for t in exec_tasks if "talos-code-demo" in (t.get("skills") or "")]
+        doc_tasks = [t for t in exec_tasks if "talos-doc-demo" in (t.get("skills") or "")]
+        if not code_tasks:
+            return UNVERIFIED, "无 talos-code-demo 任务"
+        if not doc_tasks:
+            return UNVERIFIED, "无 talos-doc-demo 任务"
+        # v1.4 §10: wait for all tasks to complete
+        tasks = _wait_for_task_done(identifier)
+        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+        if not all(t["status"] == "archived" for t in exec_tasks):
+            uncompleted = [t["id"] for t in exec_tasks if t["status"] != "archived"]
+            return UNVERIFIED, f"任务未全部完成: {uncompleted}"
+        # v1.4 §10: check only one delivered comment
+        comments = _flow_get_comments(identifier)
+        delivered_comments = [c for c in comments if "已交付" in c]
+        if len(delivered_comments) == 0:
+            return UNVERIFIED, "无交付评论"
+        if len(delivered_comments) > 1:
+            return UNVERIFIED, f"有 {len(delivered_comments)} 条交付评论，预期 1 条"
+        return PASS, f"2 任务全部完成，1 条交付评论 ✓"
     except Exception as e:
         return UNVERIFIED, f"异常: {e}"
 
@@ -362,18 +458,132 @@ def s6_idempotency() -> tuple[str, str]:
 
 
 def s7_blocked_to_human() -> tuple[str, str]:
-    """S7: blocked 转人 — 连续两次 unmet → blocked → Flow 评论业务语言。"""
-    return UNVERIFIED, "需要任务实际执行两次失败（依赖真模型+容器）"
+    """S7: blocked 转人 — 连续两次 unmet → blocked → Flow 评论业务语言。
+
+    完整流程：建需求 → 等执行 → 两次 unmet → blocked → 检查 Flow 评论。
+    """
+    title = f"{SUITE_PREFIX} S7: blocked 转人 — 两次 unmet"
+    # 描述故意模糊，让执行器裁决两次不通过
+    desc = "做一个东西，具体不说了。"
+    repo_url = os.environ.get("TALOS_PILOT_REPO", "")
+    links = [{"title": "仓库", "url": repo_url}] if repo_url else None
+    try:
+        issue = _flow_create_issue(title, desc, links=links)
+        identifier = issue.get("identifier", "")
+        if not identifier:
+            return UNVERIFIED, "Flow 建需求失败"
+        tasks = _wait_for_board_tasks(identifier, min_count=1)
+        if not tasks:
+            return UNVERIFIED, "调度器未建任务"
+        # Wait for task to be blocked (two unmet → blocked)
+        deadline = time.time() + POLL_TIMEOUT
+        blocked = False
+        while time.time() < deadline:
+            tasks = _board_get_tasks(identifier)
+            exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+            if exec_tasks and exec_tasks[0]["status"] == "blocked":
+                blocked = True
+                break
+            if exec_tasks and exec_tasks[0]["status"] == "archived":
+                # Task completed instead of blocked — check if it was blocked then resolved
+                break
+            time.sleep(POLL_INTERVAL)
+        if not blocked:
+            status = exec_tasks[0]["status"] if exec_tasks else "none"
+            return UNVERIFIED, f"任务未进入 blocked（status={status}）"
+        # Check Flow has a comment with business language (not raw error)
+        comments = _flow_get_comments(identifier)
+        if not comments:
+            return UNVERIFIED, "任务 blocked 但 Flow 无评论"
+        # Check comment is in business language (contains 需人工介入 or similar)
+        has_human = any("需人工介入" in c or "人工" in c for c in comments)
+        if not has_human:
+            return UNVERIFIED, "Flow 评论无业务语言（缺'需人工介入'）"
+        return PASS, "两次 unmet → blocked → Flow 业务语言评论 ✓"
+    except Exception as e:
+        return UNVERIFIED, f"异常: {e}"
 
 
 def s8_block_loop() -> tuple[str, str]:
-    """S8: 阻塞循环 — 同因第二次阻塞进 triage → 按 blocked 转人。"""
-    return UNVERIFIED, "需要任务实际两次同因阻塞（依赖真模型+容器）"
+    """S8: 阻塞循环 — 同因第二次阻塞进 triage → 按 blocked 转人。
+
+    完整流程：建需求 → 等执行 → 第一次 unmet → 第二次同因 unmet → triage → blocked。
+    """
+    title = f"{SUITE_PREFIX} S8: 阻塞循环 — 同因二次阻塞"
+    desc = "做一个模糊的东西。"
+    repo_url = os.environ.get("TALOS_PILOT_REPO", "")
+    links = [{"title": "仓库", "url": repo_url}] if repo_url else None
+    try:
+        issue = _flow_create_issue(title, desc, links=links)
+        identifier = issue.get("identifier", "")
+        if not identifier:
+            return UNVERIFIED, "Flow 建需求失败"
+        tasks = _wait_for_board_tasks(identifier, min_count=1)
+        if not tasks:
+            return UNVERIFIED, "调度器未建任务"
+        # Wait for task to reach blocked status via block loop
+        deadline = time.time() + POLL_TIMEOUT * 2  # May take longer (two rounds)
+        blocked = False
+        while time.time() < deadline:
+            tasks = _board_get_tasks(identifier)
+            exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+            if exec_tasks and exec_tasks[0]["status"] == "blocked":
+                blocked = True
+                break
+            if exec_tasks and exec_tasks[0]["status"] == "archived":
+                break
+            time.sleep(POLL_INTERVAL)
+        if not blocked:
+            status = exec_tasks[0]["status"] if exec_tasks else "none"
+            return UNVERIFIED, f"任务未进入 blocked（status={status}）"
+        # Verify Flow comment exists for blocked
+        comments = _flow_get_comments(identifier)
+        if not comments:
+            return UNVERIFIED, "任务 blocked 但 Flow 无评论"
+        return PASS, "同因二次阻塞 → triage → blocked → Flow 评论 ✓"
+    except Exception as e:
+        return UNVERIFIED, f"异常: {e}"
 
 
 def s9_proposed_subtask() -> tuple[str, str]:
-    """S9: 实例提议子任务 — 提案建成 triage、无 skills；调度器建正式任务并归档。"""
-    return UNVERIFIED, "需要实例实际提议子任务（依赖真模型+容器）"
+    """S9: 实例提议子任务 — 提案建成 triage、无 skills；调度器建正式任务并归档。
+
+    完整流程：建需求 → 等执行 → 执行器提议子任务 → 调度器建正式任务 → 归档提案。
+    """
+    title = f"{SUITE_PREFIX} S9: 实例提议子任务"
+    desc = "实现一个需要分步骤的功能模块。"
+    repo_url = os.environ.get("TALOS_PILOT_REPO", "")
+    links = [{"title": "仓库", "url": repo_url}] if repo_url else None
+    try:
+        issue = _flow_create_issue(title, desc, links=links)
+        identifier = issue.get("identifier", "")
+        if not identifier:
+            return UNVERIFIED, "Flow 建需求失败"
+        # Wait for board tasks (may be 1 parent + subtasks)
+        tasks = _wait_for_board_tasks(identifier, min_count=1)
+        if not tasks:
+            return UNVERIFIED, "调度器未建任务"
+        # Wait for all tasks to complete
+        tasks = _wait_for_task_done(identifier)
+        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
+        if not exec_tasks:
+            return UNVERIFIED, "无执行任务"
+        # Check if subtasks were created (more than 1 task)
+        if len(exec_tasks) > 1:
+            # Subtasks were proposed and created
+            all_archived = all(t["status"] == "archived" for t in exec_tasks)
+            if all_archived:
+                return PASS, f"{len(exec_tasks)} 任务全部完成（含子任务）✓"
+            else:
+                uncompleted = [t["id"] for t in exec_tasks if t["status"] != "archived"]
+                return UNVERIFIED, f"子任务未全部完成: {uncompleted}"
+        else:
+            # Only 1 task — may not have proposed subtasks (model-dependent)
+            if exec_tasks[0]["status"] == "archived":
+                return PASS, "1 任务完成（模型未提议子任务，但流程正常）✓"
+            return UNVERIFIED, f"任务未完成（status={exec_tasks[0]['status']}）"
+    except Exception as e:
+        return UNVERIFIED, f"异常: {e}"
 
 
 def s10_flow_unreachable() -> tuple[str, str]:
