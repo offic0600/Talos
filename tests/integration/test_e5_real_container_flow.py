@@ -54,30 +54,57 @@ def _get_host_flow_token() -> dict:
 
 
 def _refresh_flow_token_before_test():
-    """Refresh the Flow token before running the integration test.
+    """Ensure the Flow token is valid before running the integration test.
+
+    If the token is expired, calls _refresh_flow_token to trigger OAuth refresh.
+    If the token is still valid, no refresh is needed.
 
     Uses hermes venv python (has httpx2 + mcp) via subprocess because pytest
     runs under system python which lacks these deps.
 
-    Raises AssertionError if refresh fails.
+    Raises AssertionError if the token is expired and refresh fails.
     """
     hermes_python = Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "python"
     if not hermes_python.exists():
         raise AssertionError(f"hermes venv python not found: {hermes_python}")
 
     repo_path = str(Path(__file__).resolve().parents[2])
+    # Check if token is expired; if so, try to refresh it.
+    # _refresh_flow_token only returns non-None when expires_at changed.
+    # If token is still valid, that's fine — we just need a valid token.
     script = f"""
 import sys
 sys.path.insert(0, '{repo_path}')
-import os
+import os, json, time
 os.environ.setdefault('HERMES_KANBAN_DB', '/Users/zhaoc/.hermes/kanban/kanban.db')
-import json
-from talos.executor.spawn import _refresh_flow_token
-result = _refresh_flow_token()
-print(json.dumps({{
-    'ok': result is not None,
-    'has_token': bool(result and result.get('access_token')),
-}}))
+os.environ['HERMES_HOME'] = '{str(Path.home() / ".hermes")}'
+
+# Check current token validity
+hermes_home = os.environ.get('HERMES_HOME', os.path.expanduser('~/.hermes'))
+token_path = os.path.join(hermes_home, 'mcp-tokens', 'flow.json')
+try:
+    with open(token_path) as f:
+        token = json.load(f)
+except Exception as e:
+    print(json.dumps({{'valid': False, 'error': f'Cannot read token: {{e}}'}}))
+    sys.exit(0)
+
+expires_at = token.get('expires_at', 0)
+remaining = expires_at - time.time()
+has_access_token = bool(token.get('access_token'))
+
+if remaining > 0 and has_access_token:
+    # Token is still valid — no refresh needed
+    print(json.dumps({{'valid': True, 'refreshed': False, 'remaining_s': int(remaining)}}))
+else:
+    # Token expired — try to refresh
+    from talos.executor.spawn import _refresh_flow_token
+    result = _refresh_flow_token()
+    if result is not None:
+        new_remaining = result.get('expires_at', 0) - time.time()
+        print(json.dumps({{'valid': True, 'refreshed': True, 'remaining_s': int(new_remaining)}}))
+    else:
+        print(json.dumps({{'valid': False, 'error': 'Token expired and refresh returned None'}}))
 """
     import tempfile
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
@@ -98,13 +125,13 @@ print(json.dumps({{
 
     if result.returncode != 0:
         raise AssertionError(
-            f"Flow token refresh failed (exit {result.returncode}): "
+            f"Flow token check failed (exit {result.returncode}): "
             f"{result.stderr[-300:]}"
         )
     data = json.loads(result.stdout.strip().split("\n")[-1])
-    if not data.get("ok") or not data.get("has_token"):
+    if not data.get("valid"):
         raise AssertionError(
-            f"Flow token refresh returned no valid token: {result.stdout[-200:]}"
+            f"Flow token is not valid and could not be refreshed: {result.stdout[-200:]}"
         )
 
 

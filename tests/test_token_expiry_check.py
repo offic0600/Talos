@@ -1,23 +1,18 @@
-"""Tests for Flow token expiry check before dispatching platform-credential tasks.
+"""Tests for Flow token expiry check — three-case dispatch logic.
 
-Before dispatching a task that declares credentials: platform, the executor
-checks the host Flow token's remaining validity:
-  - If remaining > task_max_runtime + 300s → proceed (OK)
-  - If remaining <= task_max_runtime + 300s → try to refresh
-  - If refresh fails → don't dispatch, log error, retry next tick
+Three cases:
+1. remaining >= task_max_runtime + 300s → dispatch (OK)
+2. token expired (remaining <= 0) → try refresh via Flow client, only dispatch if expires_at changed
+3. not expired but insufficient (0 < remaining < required) → don't dispatch, log token_wait, retry next tick
 
-Design ref: E5 §3 — token refresh before dispatch.
-
-_refresh_flow_token was originally implemented (commit 63f3d77) as a subprocess
-calling `hermes mcp refresh flow`. That command does not exist (hermes mcp has
-`reauth`, not `refresh`). The implementation now uses the Flow MCP client to
-send a read-only request (get_workspace) which triggers the hermes OAuth client's
-automatic token refresh internally.
+Also: tasks requiring platform credentials with task_max_runtime > 2700s (45min)
+are rejected as declaration errors before dispatch.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -25,170 +20,213 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from talos.executor.credentials import TokenExpiryError
-from talos.executor.spawn import check_flow_token_expiry
+from talos.executor.spawn import check_flow_token_expiry, TOKEN_MAX_RUNTIME_LIMIT
 
 
 class TestCheckFlowTokenExpiry:
-    """Token expiry check scenarios."""
+    """Three-case token expiry check."""
 
-    def _make_decl(self, verification_timeout_s=900):
+    def _make_decl(self, verification_timeout_s=900, credentials=None):
         """Create a mock declaration with platform credentials."""
         decl = MagicMock()
-        decl.credentials = [{"kind": "platform"}]
+        decl.credentials = credentials or [{"kind": "platform"}]
         decl.verification = MagicMock()
         decl.verification.required = True
         decl.verification.timeout_s = verification_timeout_s
         return decl
 
-    def test_sufficient_validity_no_refresh_needed(self):
-        """Token expires far in the future → no refresh needed, returns OK."""
-        # task_max_runtime = 60 + 900 + 60 = 1020s
-        # need > 1020 + 300 = 1320s remaining
-        # Set expiry to now + 3600s (1 hour, well above 1320s)
+    def test_case1_sufficient_remaining_dispatch(self):
+        """Case 1: remaining >= task_max_runtime + 300s → dispatch."""
+        # task_max_runtime = 60 + 900 + 60 = 1020s, need > 1320s
         now = time.time()
         token_data = {
             "access_token": "flow_oauth_fake_token_12345",
             "expires_at": now + 3600,
         }
         decl = self._make_decl(verification_timeout_s=900)
+        check_flow_token_expiry(decl, token_data)  # no exception = OK
 
-        # Should not raise, should not try to refresh
-        check_flow_token_expiry(decl, token_data)  # no exception = pass
-
-    def test_needs_refresh_and_succeeds(self):
-        """Token about to expire → refresh via Flow client → returns new token.
-
-        Verifies that _refresh_flow_token is called, and when it returns a
-        valid token (with new expires_at), check_flow_token_expiry returns it.
-        """
+    def test_case3_not_expired_but_insufficient_token_wait(self):
+        """Case 3: 0 < remaining < required → don't dispatch, log token_wait."""
         now = time.time()
+        # remaining = 200s, required = 1320s
         token_data = {
             "access_token": "flow_oauth_fake_token_12345",
-            "expires_at": now + 100,
+            "expires_at": now + 200,
+        }
+        decl = self._make_decl(verification_timeout_s=900)
+
+        with patch("talos.executor.spawn.log_event") as mock_log:
+            with pytest.raises(TokenExpiryError) as exc_info:
+                check_flow_token_expiry(decl, token_data)
+
+            # Should have logged a token_wait event
+            log_calls = mock_log.call_args_list
+            event_names = [c[0][0] if c[0] else c[1].get("event", "") for c in log_calls]
+            assert any("token_wait" in str(name) for name in event_names), \
+                f"Expected token_wait event, got: {event_names}"
+
+    def test_case2_expired_refresh_succeeds(self):
+        """Case 2: token expired → refresh → expires_at changed → dispatch."""
+        now = time.time()
+        token_data = {
+            "access_token": "flow_oauth_old_token",
+            "expires_at": now - 100,  # expired 100s ago
         }
         decl = self._make_decl(verification_timeout_s=900)
 
         refreshed_data = {
-            "access_token": "flow_oauth_refreshed_token_67890",
-            "expires_at": now + 3600,
+            "access_token": "flow_oauth_new_token",
+            "expires_at": now + 3600,  # new expiry
         }
 
         with patch("talos.executor.spawn._refresh_flow_token", return_value=refreshed_data) as mock_refresh:
             result = check_flow_token_expiry(decl, token_data)
             mock_refresh.assert_called_once()
-            assert result["access_token"] == "flow_oauth_refreshed_token_67890"
             assert result["expires_at"] == now + 3600
 
-    def test_refresh_fails_raises_error(self):
-        """Token about to expire → refresh returns None → raises TokenExpiryError.
-
-        _refresh_flow_token returns None when the Flow client request fails
-        or when expires_at hasn't changed after the request.
-        """
+    def test_case2_expired_refresh_fails(self):
+        """Case 2: token expired → refresh returns None → TokenExpiryError."""
         now = time.time()
         token_data = {
-            "access_token": "flow_oauth_fake_token_12345",
-            "expires_at": now + 100,
+            "access_token": "flow_oauth_old_token",
+            "expires_at": now - 100,  # expired
         }
         decl = self._make_decl(verification_timeout_s=900)
 
         with patch("talos.executor.spawn._refresh_flow_token", return_value=None):
             with pytest.raises(TokenExpiryError) as exc_info:
                 check_flow_token_expiry(decl, token_data)
-            assert "refresh" in str(exc_info.value).lower() or "令牌" in str(exc_info.value)
+            assert "刷新失败" in str(exc_info.value) or "refresh" in str(exc_info.value).lower()
+
+    def test_case2_expired_refresh_no_change(self):
+        """Case 2: token expired → refresh called but expires_at didn't change → fail."""
+        now = time.time()
+        token_data = {
+            "access_token": "flow_oauth_old_token",
+            "expires_at": now - 100,  # expired
+        }
+        decl = self._make_decl(verification_timeout_s=900)
+
+        # _refresh_flow_token returns data with same expires_at (didn't actually refresh)
+        stale_data = {
+            "access_token": "flow_oauth_old_token",
+            "expires_at": now - 100,  # same as before
+        }
+
+        with patch("talos.executor.spawn._refresh_flow_token", return_value=stale_data):
+            with pytest.raises(TokenExpiryError):
+                check_flow_token_expiry(decl, token_data)
 
     def test_no_platform_credentials_skips_check(self):
         """Task without platform credentials → no check needed."""
         decl = MagicMock()
-        decl.credentials = [{"kind": "git"}]  # no platform
+        decl.credentials = [{"kind": "git"}]
+        decl.verification = MagicMock()
+        decl.verification.required = True
+        decl.verification.timeout_s = 900
         token_data = {"access_token": "x", "expires_at": time.time() + 10}
-
-        # Should be a no-op
         check_flow_token_expiry(decl, token_data)  # no exception
 
-    def test_verification_not_required_uses_default_timeout(self):
-        """When verification is not required, task_max_runtime uses 0 timeout."""
+    def test_max_runtime_exceeds_limit_rejected(self):
+        """Task with task_max_runtime > 2700s (45min) → declaration error."""
+        # verification_timeout_s = 2700 → task_max_runtime = 60 + 2700 + 60 = 2820s > 2700s
         now = time.time()
-        # task_max_runtime = 60 + 0 + 60 = 120s, need > 420s
-        # Token has 500s left → sufficient
         token_data = {
             "access_token": "flow_oauth_fake_token_12345",
-            "expires_at": now + 500,
+            "expires_at": now + 7200,
         }
-        decl = MagicMock()
-        decl.credentials = [{"kind": "platform"}]
-        decl.verification = MagicMock()
-        decl.verification.required = False
-        decl.verification.timeout_s = 0
+        decl = self._make_decl(verification_timeout_s=2700)
 
-        check_flow_token_expiry(decl, token_data)  # no exception
+        with pytest.raises(TokenExpiryError) as exc_info:
+            check_flow_token_expiry(decl, token_data)
+        assert "2700" in str(exc_info.value) or "45" in str(exc_info.value)
 
 
 class TestRefreshFlowTokenRealCall:
-    """Real call test: uses the host's actual Flow token cache.
+    """Real call test: uses a temporary copy of the host's Flow token cache
+    with expires_at set to the past to simulate expiry.
 
-    This test triggers a real Flow MCP request (get_workspace) to force the
-    hermes OAuth client to refresh the token. It requires:
-    - ~/.hermes/mcp-tokens/flow.json to exist with a refresh_token
-    - Network access to the Flow MCP server
-    - hermes venv python (for httpx2)
-
-    The test runs _refresh_flow_token via the hermes venv python in a
-    subprocess, because pytest runs under system python which lacks httpx2.
-    In production, the executor already runs under hermes venv python.
+    This forces the MCP OAuth client to actually refresh the token.
     """
 
-    def test_real_refresh_returns_valid_token(self):
-        """_refresh_flow_token sends a Flow MCP request that triggers OAuth
-        auto-refresh, and returns a dict with access_token."""
+    def test_real_refresh_on_expired_token(self):
+        """When token is expired, _refresh_flow_token triggers a real OAuth
+        refresh and expires_at changes to a newer value."""
         import subprocess
         import tempfile
-        import os
 
-        token_path = Path.home() / ".hermes" / "mcp-tokens" / "flow.json"
-        if not token_path.exists():
+        real_token_path = Path.home() / ".hermes" / "mcp-tokens" / "flow.json"
+        if not real_token_path.exists():
             pytest.skip("No flow.json token cache — run 'hermes mcp login flow' first")
 
-        original_data = json.loads(token_path.read_text())
-        if "refresh_token" not in original_data:
+        real_data = json.loads(real_token_path.read_text())
+        if "refresh_token" not in real_data:
             pytest.skip("No refresh_token in flow.json — cannot auto-refresh")
 
-        original_expires = original_data.get("expires_at", 0)
-
-        # Use hermes venv python because it has httpx2 + mcp installed.
-        # pytest runs under system python (3.12) which lacks these deps.
-        # In production, the executor already runs under hermes venv python.
         hermes_python = Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "python"
         if not hermes_python.exists():
             pytest.skip("hermes venv python not found")
 
-        # Write a temp script to avoid -c quoting issues with multi-line code
-        repo_path = "/Users/zhaoc/Documents/Projects/AI-Native-Delivery/Talos"
+        repo_path = str(Path(__file__).resolve().parents[1])
+
+        # The script creates a temp HERMES_HOME, copies flow.json there with
+        # expired expires_at, then calls _refresh_flow_token
         script = f"""
-import sys
+import sys, os, json, shutil, tempfile, time
 sys.path.insert(0, '{repo_path}')
-import os
-os.environ.setdefault('HERMES_KANBAN_DB', '/Users/zhaoc/.hermes/kanban/kanban.db')
-import json
+
+# Create temp HERMES_HOME — must set AFTER sys.path is configured
+tmp_home = tempfile.mkdtemp(prefix="talos-token-test-")
+os.environ['HERMES_HOME'] = tmp_home
+os.environ['HERMES_KANBAN_DB'] = '/Users/zhaoc/.hermes/kanban/kanban.db'
+
+# Copy real token to temp location with expired expires_at
+real_token = json.loads(open(os.path.expanduser('~/.hermes/mcp-tokens/flow.json')).read())
+# Set expires_at to 10 minutes ago to force refresh
+real_token['expires_at'] = time.time() - 600
+
+token_dir = os.path.join(tmp_home, 'mcp-tokens')
+os.makedirs(token_dir, exist_ok=True)
+token_path = os.path.join(token_dir, 'flow.json')
+with open(token_path, 'w') as f:
+    json.dump(real_token, f)
+
+# Also copy client.json and meta.json (needed for OAuth)
+for fname in ['flow.client.json', 'flow.meta.json']:
+    src = os.path.expanduser(f'~/.hermes/mcp-tokens/{{fname}}')
+    if os.path.exists(src):
+        shutil.copy2(src, os.path.join(token_dir, fname))
+
+old_expires = real_token['expires_at']
+print(f'old_expires: {{old_expires}}', flush=True)
+
 from talos.executor.spawn import _refresh_flow_token
 result = _refresh_flow_token()
-print(json.dumps({{
-    'ok': result is not None,
-    'has_token': bool(result and result.get('access_token')),
-    'expires_at': result.get('expires_at', 0) if result else 0
-}}))
+
+if result is None:
+    print(json.dumps({{'ok': False, 'error': 'returned None'}}))
+else:
+    new_expires = result.get('expires_at', 0)
+    print(f'new_expires: {{new_expires}}', flush=True)
+    print(json.dumps({{
+        'ok': new_expires > old_expires,
+        'has_token': bool(result.get('access_token')),
+        'old_expires': old_expires,
+        'new_expires': new_expires,
+    }}))
+
+# Cleanup
+shutil.rmtree(tmp_home, ignore_errors=True)
 """
+
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
             f.write(script)
             script_path = f.name
 
         try:
-            # Clean environment — pytest's conftest may redirect HERMES_HOME
-            # to a tmp dir and PYTHONPATH to a Python 3.14 venv.
-            # Both break the hermes venv python subprocess.
             clean_env = dict(os.environ)
             clean_env.pop("PYTHONPATH", None)
-            # Restore real HERMES_HOME so OAuth client finds ~/.hermes/mcp-tokens/
             clean_env["HERMES_HOME"] = str(Path.home() / ".hermes")
             result = subprocess.run(
                 [str(hermes_python), script_path],
@@ -199,17 +237,23 @@ print(json.dumps({{
             os.unlink(script_path)
 
         if result.returncode != 0:
-            if "WouldBlock" in result.stderr or "Connection failed" in result.stderr:
-                pytest.fail(f"Flow MCP connection failed (token may be expired): {result.stderr[-300:]}")
+            if "WouldBlock" in result.stderr:
+                pytest.fail(f"Flow MCP WouldBlock (token may need re-auth): {result.stderr[-300:]}")
             pytest.fail(f"hermes venv python failed: {result.stderr[-300:]}")
 
-        data = json.loads(result.stdout.strip().split("\n")[-1])
-        assert data["ok"], "_refresh_flow_token returned None — refresh failed"
-        assert data["has_token"], "result missing access_token"
+        # Parse the last JSON line from stdout
+        lines = result.stdout.strip().split("\n")
+        json_line = None
+        for line in reversed(lines):
+            line = line.strip()
+            if line.startswith("{"):
+                json_line = line
+                break
 
-        # If token was near expiry, expires_at should have changed
-        if data["expires_at"] != original_expires:
-            assert data["expires_at"] > original_expires, (
-                f"expires_at should increase after refresh: "
-                f"old={original_expires} new={data['expires_at']}"
-            )
+        if json_line is None:
+            pytest.fail(f"No JSON in stdout: {result.stdout[-300:]}")
+
+        data = json.loads(json_line)
+        assert data["ok"], \
+            f"Refresh did not change expires_at (old={data.get('old_expires')} new={data.get('new_expires')})"
+        assert data["has_token"], "Result missing access_token"

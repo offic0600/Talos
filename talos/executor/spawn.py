@@ -36,24 +36,31 @@ from talos.executor.sentinel import start_sentinel
 
 # ── Token expiry check (E5 §3) ──────────────────────────────────────────
 
+TOKEN_MAX_RUNTIME_LIMIT = 2700  # 45 minutes — tasks needing platform credentials
+                                 # must not run longer than this (declaration error if exceeded)
+
+
 def _refresh_flow_token() -> dict | None:
     """Refresh the Flow access_token via the Flow MCP client.
 
     Sends a read-only request (get_workspace) through the hermes OAuth client,
-    which automatically refreshes the token if it's near expiry. After the
+    which automatically refreshes the token when it's expired. After the
     request, re-reads flow.json to get the updated token.
 
-    Returns the refreshed token data dict on success, None on failure.
+    Returns the refreshed token data dict ONLY if expires_at changed to a
+    newer value. Returns None if the request failed or expires_at didn't change.
 
     Note: This replaced the original subprocess approach (`hermes mcp refresh
     flow`) from commit 63f3d77 because that command does not exist — hermes mcp
     has `reauth` (interactive, needs browser) but not `refresh`. The Flow MCP
-    client's OAuth layer handles refresh automatically when needed.
+    client's OAuth layer handles refresh automatically when the token is expired.
     """
     import json as _json
     import asyncio
 
-    token_path = os.path.expanduser("~/.hermes/mcp-tokens/flow.json")
+    # Resolve token path from HERMES_HOME (consistent with the OAuth client)
+    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
+    token_path = os.path.join(hermes_home, "mcp-tokens", "flow.json")
     try:
         with open(token_path) as f:
             old_expires = _json.load(f).get("expires_at", 0)
@@ -72,17 +79,15 @@ def _refresh_flow_token() -> dict | None:
         log_event("token_refresh_failed", msg=f"Flow client request failed: {e}")
         return None
 
-    # Re-read the token file — the OAuth client may have refreshed it
+    # Re-read the token file — the OAuth client should have refreshed it
     try:
         with open(token_path) as f:
             new_data = _json.load(f)
         new_expires = new_data.get("expires_at", 0)
-        has_at = bool(new_data.get("access_token"))
+        # Only return if expires_at actually changed to a newer value.
+        # No "has access_token" fallback — if the token wasn't refreshed,
+        # the caller must handle it (wait or fail).
         if new_expires > old_expires:
-            return new_data
-        # Token wasn't near expiry so MCP client didn't refresh it.
-        # That's still a valid state — return the current token.
-        if has_at:
             return new_data
         return None
     except Exception as e:
@@ -93,11 +98,15 @@ def _refresh_flow_token() -> dict | None:
 def check_flow_token_expiry(decl, token_data: dict) -> dict:
     """Check Flow token validity before dispatching a platform-credential task.
 
-    Returns the (possibly refreshed) token_data dict.
-    Raises TokenExpiryError if the token cannot be refreshed.
+    Three cases:
+    1. remaining >= task_max_runtime + 300s → dispatch (OK)
+    2. token expired (remaining <= 0) → try refresh, only dispatch if expires_at changed
+    3. 0 < remaining < required → don't dispatch, log token_wait, retry next tick
 
-    - task_max_runtime = 60 + verification_timeout_s + 60
-    - required_remaining = task_max_runtime + 300
+    Also rejects tasks where task_max_runtime > 2700s (45min) as declaration errors.
+
+    Returns the (possibly refreshed) token_data dict.
+    Raises TokenExpiryError if the token cannot be used for this task.
     """
     has_platform = any(
         getattr(c, "kind", c.get("kind", "") if isinstance(c, dict) else "") == "platform"
@@ -111,24 +120,43 @@ def check_flow_token_expiry(decl, token_data: dict) -> dict:
         if decl.verification.required:
             verification_timeout_s = decl.verification.timeout_s
     task_max_runtime = 60 + verification_timeout_s + 60
+
+    # Reject tasks that exceed the max runtime limit
+    if task_max_runtime > TOKEN_MAX_RUNTIME_LIMIT:
+        raise TokenExpiryError(
+            f"声明错误：需要平台凭据的任务最长运行时间 {task_max_runtime}s 超过限制 "
+            f"{TOKEN_MAX_RUNTIME_LIMIT}s（45分钟），不派发此任务"
+        )
+
     required_remaining = task_max_runtime + 300
 
     expires_at = token_data.get("expires_at", 0)
     now = time.time()
     remaining = expires_at - now
 
+    # Case 1: sufficient remaining time → dispatch
     if remaining > required_remaining:
         return token_data
 
-    # Need to refresh
-    log_event("token_refresh_needed",
-              extra={"remaining_s": int(remaining), "required_s": required_remaining})
-    refreshed = _refresh_flow_token()
-    if refreshed and refreshed.get("access_token"):
-        return refreshed
+    # Case 2: token expired → try refresh
+    if remaining <= 0:
+        log_event("token_refresh_needed",
+                  extra={"remaining_s": int(remaining), "required_s": required_remaining})
+        refreshed = _refresh_flow_token()
+        if refreshed and refreshed.get("expires_at", 0) > expires_at:
+            return refreshed
+        raise TokenExpiryError(
+            f"令牌已过期（剩余 {int(remaining)}s），刷新失败，不派发此任务"
+        )
 
+    # Case 3: not expired but insufficient → don't dispatch, wait for next tick
+    log_event("token_wait",
+              extra={"remaining_s": int(remaining), "required_s": required_remaining},
+              msg=f"令牌未过期但剩余时间不足（剩余 {int(remaining)}s < 需要 {required_remaining}s），"
+                  f"不派发，等待下一轮")
     raise TokenExpiryError(
-        f"令牌剩余有效期不足（{int(remaining)}s < {required_remaining}s），刷新失败，不派发此任务"
+        f"令牌未过期但剩余时间不足（剩余 {int(remaining)}s < 需要 {required_remaining}s），"
+        f"不派发，等待下一轮"
     )
 
 
