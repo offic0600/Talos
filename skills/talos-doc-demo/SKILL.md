@@ -8,6 +8,8 @@ completion_contract:
   artifacts:
     - path: "${workspace}/docs/spec.md"
       min_bytes: 100
+  git:
+    require_push: false
   verification:
     required: false
     source: none

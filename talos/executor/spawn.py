@@ -176,7 +176,12 @@ def _build_context_md(task: Any, decl: Declaration) -> str:
         parts.append("**Expected artifacts:**")
         for art in decl.artifacts:
             parts.append(f"  - `{art.path}` (min {art.min_bytes} bytes)")
-    if decl.git.branch:
+    # Only show git branch info when there are git_branch deliverables;
+    # doc-only tasks (platform_attachment only) must not be told git push is required.
+    has_git_delivery = decl.git.require_push and any(
+        d.kind == "git_branch" for d in decl.deliverables
+    )
+    if has_git_delivery and decl.git.branch:
         parts.append(f"\n**Git branch:** `{decl.git.branch}` (push required: {decl.git.require_push})")
     if decl.verification.required:
         parts.append(f"\n**Verification:** source={decl.verification.source}, timeout={decl.verification.timeout_s}s")
@@ -189,9 +194,7 @@ def _build_context_md(task: Any, decl: Declaration) -> str:
                 parts.append(f"  - platform_attachment: `{dl.path}`")
 
     # ③ Closing requirements (driven by declaration, §5.3 correction)
-    has_git_delivery = decl.git.require_push and any(
-        d.kind == "git_branch" for d in decl.deliverables
-    )
+    # has_git_delivery already computed above
     parts.append("\n---\n## Completion Requirements\n")
     if has_git_delivery:
         push_branch = decl.git.branch or f"talos/{task.id}"
