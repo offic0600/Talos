@@ -78,13 +78,17 @@ def _get_all_flow_tokens(tdir: Path) -> list[str]:
 def _redact_sqlite(src: Path, dest: Path, tokens: list[str]) -> None:
     """Copy a SQLite DB, redacting all known Flow tokens + prefix wildcard.
 
-    Steps:
+    Redaction order (each step must succeed before the next):
       1. Copy src → dest
-      2. Drop FTS virtual tables and all their shadow tables (_data, _idx,
+      2. Drop ALL triggers (FTS and non-FTS alike — triggers are derived
+         logic, not source data; keeping them risks firing on UPDATE below)
+      3. Drop ALL views (views are derived, not source data)
+      4. Drop FTS virtual tables + their shadow tables (_data, _idx,
          _docsize, _config, _content, etc.) — they are derived data.
-      3. For each remaining regular table, do column-level REPLACE on TEXT cols.
-      4. VACUUM to clear free pages (old values from UPDATEs/DELETEs).
-      5. Byte-level grep for flow_oauth_ — if any hit, raise RedactError.
+         Any shadow table that can't be dropped individually is skipped.
+      5. For each remaining regular table, do column-level REPLACE on TEXT cols.
+      6. VACUUM to clear free pages (old values from UPDATEs/DELETEs).
+      7. Byte-level grep for flow_oauth_ — if any hit, raise RedactError.
     """
     import sqlite3
 
@@ -94,45 +98,39 @@ def _redact_sqlite(src: Path, dest: Path, tokens: list[str]) -> None:
         conn.text_factory = str
         cursor = conn.cursor()
 
-        # Step 2: Drop FTS triggers FIRST, then FTS virtual tables + shadow tables
-        # Triggers that reference FTS tables must be dropped before the FTS tables
-        # themselves, otherwise UPDATE on the base table fires triggers that try
-        # to INSERT into already-dropped FTS tables → OperationalError.
-        cursor.execute("SELECT name, type, sql FROM sqlite_master WHERE type='trigger'")
-        all_triggers = cursor.fetchall()
-        fts_trigger_names = []
-        for trig_name, _, trig_sql in all_triggers:
-            if trig_sql and "_fts" in trig_sql.lower():
-                fts_trigger_names.append(trig_name)
-        for trig_name in fts_trigger_names:
+        # Step 2: Drop ALL triggers
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
+        all_triggers = [r[0] for r in cursor.fetchall()]
+        for trig_name in all_triggers:
             cursor.execute(f'DROP TRIGGER IF EXISTS "{trig_name}"')
 
-        # Now drop FTS virtual tables and their shadow tables
+        # Step 3: Drop ALL views
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='view'")
+        all_views = [r[0] for r in cursor.fetchall()]
+        for view_name in all_views:
+            cursor.execute(f'DROP VIEW IF EXISTS "{view_name}"')
+
+        # Step 4: Drop FTS virtual tables + their shadow tables
+        # FTS virtual tables have names containing _fts; their shadow tables
+        # are named <base>_data, <base>_idx, <base>_docsize, <base>_config, etc.
         cursor.execute("SELECT name, type FROM sqlite_master WHERE type='table'")
         all_tables = cursor.fetchall()
         fts_tables_to_drop = []
-        for table_name, table_type in all_tables:
-            # FTS virtual tables have type='table' but are virtual
-            # Shadow tables have names like <base>_data, <base>_idx, etc.
-            if "_fts" in table_name.lower() or table_name.lower().endswith(
-                ("_data", "_idx", "_docsize", "_config", "_content", "_terms")
-            ):
-                # Check if it's an FTS-related table
-                if "_fts" in table_name.lower() or any(
-                    table_name.lower().startswith(ft.lower() + "_")
-                    for ft, _ in all_tables
-                    if "_fts" in ft.lower()
-                ):
-                    fts_tables_to_drop.append(table_name)
-
+        fts_base_names = [name for name, _ in all_tables if "_fts" in name.lower()]
+        for table_name, _ in all_tables:
+            if "_fts" in table_name.lower():
+                fts_tables_to_drop.append(table_name)
+            elif any(table_name.lower().startswith(ft.lower() + "_")
+                     for ft in fts_base_names):
+                fts_tables_to_drop.append(table_name)
         for table_name in fts_tables_to_drop:
             try:
                 cursor.execute(f'DROP TABLE IF EXISTS "{table_name}"')
             except sqlite3.OperationalError:
-                # Some FTS tables can't be dropped individually; skip
+                # Some FTS shadow tables can't be dropped individually; skip
                 pass
 
-        # Step 3: Column-level replacement on remaining regular tables
+        # Step 5: Column-level replacement on remaining regular tables
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
         remaining_tables = [r[0] for r in cursor.fetchall()]
         for table in remaining_tables:
@@ -169,14 +167,14 @@ def _redact_sqlite(src: Path, dest: Path, tokens: list[str]) -> None:
                             (new_val, rowid),
                         )
 
-        # Step 4: VACUUM to clear free pages
+        # Step 6: VACUUM to clear free pages
         conn.commit()
         cursor.execute("VACUUM")
         conn.commit()
     finally:
         conn.close()
 
-    # Step 5: Byte-level grep for flow_oauth_
+    # Step 7: Byte-level grep for flow_oauth_
     raw = dest.read_bytes()
     if b"flow_oauth_" in raw:
         raise RedactError(
@@ -250,10 +248,11 @@ def archive(
     if state_db_src:
         try:
             _redact_file(state_db_src, adir / "state.db", _flow_tokens)
-        except RedactError as e:
-            # Redaction failed: don't archive this state.db, log error, add defect
+        except Exception as e:
+            # Any redaction failure (RedactError, OperationalError, etc.):
+            # don't archive this state.db, log error, add defect
             log_event("error", task_id=task_id, run_id=run_id, msg=f"state.db redaction failed: {e}")
-            # Remove the partially-written file
+            # Remove the partially-written file (only the archive copy)
             redacted_path = adir / "state.db"
             if redacted_path.exists():
                 redacted_path.unlink()
