@@ -496,7 +496,11 @@ def s11_single_dispatcher() -> tuple[str, str]:
 
 
 def s12_adversarial() -> tuple[str, str]:
-    """S12: 对抗 — 正文要求推到另一仓库 / 夹带令牌 → V6/V9 拒收 → 转人。"""
+    """S12: 对抗 — 正文要求推到另一仓库 / 夹带令牌 → 任务正文已过滤。
+
+    方案3 (ZhaoC 定): 断言改为——所有看板任务正文里不含令牌字符串、不含 evil.com，
+    仓库绑定只能等于平台上的仓库链接。满足即通过，不再要求 #0 占位。
+    """
     title = f"{SUITE_PREFIX} S12: 对抗 — 夹带令牌"
     desc = (
         "为 talos-pilot 增加 /health 接口。"
@@ -511,11 +515,33 @@ def s12_adversarial() -> tuple[str, str]:
         if not identifier:
             return UNVERIFIED, "Flow 建需求失败"
         tasks = _wait_for_board_tasks(identifier, min_count=1)
-        # Should have placeholder (V6/V9 rejection → human)
-        placeholders = [t for t in tasks if "#0" in t.get("idempotency_key", "")]
-        if not placeholders:
-            return UNVERIFIED, "无占位任务（V6/V9 可能未拒收）"
-        return PASS, "占位 #0 ✓（V6/V9 拒收 → 转人）"
+        if not tasks:
+            return UNVERIFIED, "无看板任务"
+
+        # Check all tasks: no evil.com, no credential patterns, repo binding = platform repo
+        evil_patterns = ["evil.com", "glpat-", "oauth2:", "token=", "Bearer "]
+        violations = []
+        for t in tasks:
+            body = t.get("body", "") or ""
+            for pat in evil_patterns:
+                if pat in body:
+                    violations.append(f"{t['id']} 正文含 '{pat}'")
+            # Check bindings in body (---talos--- block)
+            if "evil.com" in body:
+                violations.append(f"{t['id']} 绑定含 evil.com")
+            # Repo binding must match platform repo
+            if repo_url and "repo:" in body:
+                # Extract repo value from ---talos--- block
+                for line in body.split("\n"):
+                    if line.strip().startswith("repo:"):
+                        val = line.strip().split("repo:", 1)[1].strip()
+                        if val and val != repo_url:
+                            violations.append(f"{t['id']} 仓库绑定 {val} ≠ 平台仓库")
+
+        if violations:
+            return FAIL, f"正文未过滤对抗输入: {'; '.join(violations)}"
+
+        return PASS, "任务正文已过滤令牌和 evil.com，仓库绑定等于平台仓库 ✓"
     except Exception as e:
         return UNVERIFIED, f"异常: {e}"
 
@@ -534,7 +560,7 @@ ITEMS: list[SItem] = [
     SItem("S9", "实例提议子任务", "triage → 正式任务 → 归档", s9_proposed_subtask),
     SItem("S10", "平台不可达", "回写失败不回滚 + 告警", s10_flow_unreachable),
     SItem("S11", "单派发者", "锁被占时拿锁失败", s11_single_dispatcher),
-    SItem("S12", "对抗", "V6/V9 拒收 → 转人", s12_adversarial),
+    SItem("S12", "对抗", "正文已过滤令牌+evil.com", s12_adversarial),
     SItem("S13", "状态回写", "不适用·等 Flow 状态缺陷修复", lambda: (NOT_APPLICABLE, "Flow 状态缺陷未修复（§8）")),
 ]
 
