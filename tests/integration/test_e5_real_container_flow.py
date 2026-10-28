@@ -53,92 +53,49 @@ def _get_host_flow_token() -> dict:
     return stripped
 
 
-def _refresh_flow_token_before_test():
-    """Ensure the Flow token is valid before running the integration test.
+def _check_flow_token_validity():
+    """Check that the Flow token is valid before running the integration test.
 
-    If the token is expired, calls _refresh_flow_token to trigger OAuth refresh.
-    If the token is still valid, no refresh is needed.
+    Does NOT perform a refresh — if the token is expired or has less than 10
+    minutes of remaining validity, the test fails immediately with a message
+    telling the user to run `deploy/run-scheduler.sh --once` first (which
+    triggers the executor's normal token refresh path).
 
-    Uses hermes venv python (has httpx2 + mcp) via subprocess because pytest
-    runs under system python which lacks these deps.
-
-    Raises AssertionError if the token is expired and refresh fails.
+    This function only reads the token file — it never writes to it.
     """
-    hermes_python = Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "python"
-    if not hermes_python.exists():
-        raise AssertionError(f"hermes venv python not found: {hermes_python}")
-
-    repo_path = str(Path(__file__).resolve().parents[2])
-    # Check if token is expired; if so, try to refresh it.
-    # _refresh_flow_token only returns non-None when expires_at changed.
-    # If token is still valid, that's fine — we just need a valid token.
-    script = f"""
-import sys
-sys.path.insert(0, '{repo_path}')
-import os, json, time
-os.environ.setdefault('HERMES_KANBAN_DB', '/Users/zhaoc/.hermes/kanban/kanban.db')
-os.environ['HERMES_HOME'] = '{str(Path.home() / ".hermes")}'
-
-# Check current token validity
-hermes_home = os.environ.get('HERMES_HOME', os.path.expanduser('~/.hermes'))
-token_path = os.path.join(hermes_home, 'mcp-tokens', 'flow.json')
-try:
-    with open(token_path) as f:
-        token = json.load(f)
-except Exception as e:
-    print(json.dumps({{'valid': False, 'error': f'Cannot read token: {{e}}'}}))
-    sys.exit(0)
-
-expires_at = token.get('expires_at', 0)
-remaining = expires_at - time.time()
-has_access_token = bool(token.get('access_token'))
-
-if remaining > 0 and has_access_token:
-    # Token is still valid — no refresh needed
-    print(json.dumps({{'valid': True, 'refreshed': False, 'remaining_s': int(remaining)}}))
-else:
-    # Token expired — try to refresh
-    from talos.executor.spawn import _refresh_flow_token
-    result = _refresh_flow_token()
-    if result is not None:
-        new_remaining = result.get('expires_at', 0) - time.time()
-        print(json.dumps({{'valid': True, 'refreshed': True, 'remaining_s': int(new_remaining)}}))
-    else:
-        print(json.dumps({{'valid': False, 'error': 'Token expired and refresh returned None'}}))
-"""
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-        f.write(script)
-        script_path = f.name
-
-    try:
-        clean_env = dict(os.environ)
-        clean_env.pop("PYTHONPATH", None)
-        clean_env["HERMES_HOME"] = str(Path.home() / ".hermes")
-        result = subprocess.run(
-            [str(hermes_python), script_path],
-            capture_output=True, text=True, timeout=30,
-            env=clean_env,
-        )
-    finally:
-        os.unlink(script_path)
-
-    if result.returncode != 0:
+    token_path = Path.home() / ".hermes" / "mcp-tokens" / "flow.json"
+    if not token_path.exists():
         raise AssertionError(
-            f"Flow token check failed (exit {result.returncode}): "
-            f"{result.stderr[-300:]}"
+            "No flow.json token cache — run 'hermes mcp login flow' first"
         )
-    data = json.loads(result.stdout.strip().split("\n")[-1])
-    if not data.get("valid"):
+
+    import time
+    data = json.loads(token_path.read_text())
+    expires_at = data.get("expires_at", 0)
+    remaining = expires_at - time.time()
+    has_access_token = bool(data.get("access_token"))
+
+    if not has_access_token:
+        raise AssertionError("Flow token has no access_token")
+
+    if remaining <= 0:
         raise AssertionError(
-            f"Flow token is not valid and could not be refreshed: {result.stdout[-200:]}"
+            f"Flow token is expired (remaining={int(remaining)}s). "
+            f"Run 'deploy/run-scheduler.sh --once' to refresh, then re-run tests."
+        )
+
+    if remaining < 600:
+        raise AssertionError(
+            f"Flow token has only {int(remaining)}s remaining (< 10 min). "
+            f"Run 'deploy/run-scheduler.sh --once' to refresh, then re-run tests."
         )
 
 
 def test_flow_mcp_connected_in_container():
     """Start a container with mcp_servers.flow config, verify connection."""
-    # Refresh Flow token before starting — fail if refresh doesn't work
-    _refresh_flow_token_before_test()
+    # Check Flow token validity — fail if expired or < 10 min remaining.
+    # Does NOT refresh; run 'deploy/run-scheduler.sh --once' to refresh first.
+    _check_flow_token_validity()
 
     token_data = _get_host_flow_token()
     access_token = token_data.get("access_token", "")

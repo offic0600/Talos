@@ -154,6 +154,31 @@ def _guard_real_logs(request):
             )
 
 
+@pytest.fixture(autouse=True)
+def _guard_flow_token_hash(request):
+    """Fail test if the host's flow.json token cache changes during the test.
+
+    Tests must never trigger a real OAuth refresh that writes to the host's
+    ~/.hermes/mcp-tokens/flow.json. If the SHA-256 hash changes between
+    the start and end of any test, the test fails immediately.
+    """
+    token_path = _REAL_HERMES / "mcp-tokens" / "flow.json"
+    if not token_path.exists():
+        yield
+        return
+
+    import hashlib
+    before = hashlib.sha256(token_path.read_bytes()).hexdigest()
+    yield
+    after = hashlib.sha256(token_path.read_bytes()).hexdigest()
+    if before != after:
+        pytest.fail(
+            f"Host flow.json hash changed during test "
+            f"(before={before[:12]}… after={after[:12]}…). "
+            f"Tests must not trigger real OAuth refresh on the host token."
+        )
+
+
 @pytest.fixture
 def conn():
     """Provide a fresh temporary kanban DB with real schema."""
