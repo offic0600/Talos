@@ -913,6 +913,13 @@ def adjudicate(
 
     log_event("adjudicated", task_id=task_id, run_id=run_id,
               duration_ms=(time.time() - t0) * 1000,
-              extra={"verdict": status, "problems": len(problems), "defects": len(defects)})
+              extra={
+                  "verdict": status,
+                  "problems": len(problems),
+                  "defects": len(defects),
+                  "problems_list": problems,
+                  "defects_list": defects,
+                  "verified_artifacts": deduped_artifacts,
+              })
 
     return verdict
