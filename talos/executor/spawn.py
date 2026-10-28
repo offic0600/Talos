@@ -40,61 +40,6 @@ TOKEN_MAX_RUNTIME_LIMIT = 2700  # 45 minutes — tasks needing platform credenti
                                  # must not run longer than this (declaration error if exceeded)
 
 
-def _refresh_flow_token() -> dict | None:
-    """Refresh the Flow access_token via the Flow MCP client.
-
-    Sends a read-only request (get_workspace) through the hermes OAuth client,
-    which automatically refreshes the token when it's expired. After the
-    request, re-reads flow.json to get the updated token.
-
-    Returns the refreshed token data dict ONLY if expires_at changed to a
-    newer value. Returns None if the request failed or expires_at didn't change.
-
-    Note: This replaced the original subprocess approach (`hermes mcp refresh
-    flow`) from commit 63f3d77 because that command does not exist — hermes mcp
-    has `reauth` (interactive, needs browser) but not `refresh`. The Flow MCP
-    client's OAuth layer handles refresh automatically when the token is expired.
-    """
-    import json as _json
-    import asyncio
-
-    # Resolve token path from HERMES_HOME (consistent with the OAuth client)
-    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-    token_path = os.path.join(hermes_home, "mcp-tokens", "flow.json")
-    try:
-        with open(token_path) as f:
-            old_expires = _json.load(f).get("expires_at", 0)
-    except Exception:
-        old_expires = 0
-
-    try:
-        from talos.scheduler.flow import SchedulerFlowClient
-
-        async def _do_refresh():
-            client = SchedulerFlowClient()
-            await client._call_tool("get_workspace", {})
-
-        asyncio.run(_do_refresh())
-    except Exception as e:
-        log_event("token_refresh_failed", msg=f"Flow client request failed: {e}")
-        return None
-
-    # Re-read the token file — the OAuth client should have refreshed it
-    try:
-        with open(token_path) as f:
-            new_data = _json.load(f)
-        new_expires = new_data.get("expires_at", 0)
-        # Only return if expires_at actually changed to a newer value.
-        # No "has access_token" fallback — if the token wasn't refreshed,
-        # the caller must handle it (wait or fail).
-        if new_expires > old_expires:
-            return new_data
-        return None
-    except Exception as e:
-        log_event("token_refresh_failed", msg=f"Re-read token file failed: {e}")
-        return None
-
-
 def check_flow_token_expiry(decl, token_data: dict) -> dict:
     """Check Flow token validity before dispatching a platform-credential task.
 
