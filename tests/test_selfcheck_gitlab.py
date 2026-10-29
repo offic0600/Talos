@@ -19,6 +19,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.expanduser("~/.hermes/hermes-agent"))
 
+from talos.executor.constants import WORKER_IMAGE
+
 # Create a temp DB that actually exists for _self_check item (3) to pass.
 # Do NOT set HERMES_KANBAN_DB at module level — it pollutes constants.py's
 # module-level KANBAN_DB cache and breaks other tests. Instead, use an
@@ -61,7 +63,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             try:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )
@@ -87,7 +89,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             try:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )
@@ -111,7 +113,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             try:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )
@@ -135,7 +137,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             try:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )
@@ -164,7 +166,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             with pytest.raises(SystemExit) as exc_info:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )
@@ -192,7 +194,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             with pytest.raises(SystemExit) as exc_info:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )
@@ -220,7 +222,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             try:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )
@@ -244,7 +246,7 @@ class TestSelfCheckGitLabWarnOnly:
             mock_subproc.return_value = mock.Mock(returncode=0)
             try:
                 loop_mod._self_check(
-                    worker_image="hermes-worker:latest",
+                    worker_image=WORKER_IMAGE,
                     kanban_db=_TMP_DB.name,
                     gitlab_url="https://gitlab.invalid.example",
                 )

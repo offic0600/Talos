@@ -7,12 +7,13 @@ os.environ.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
 
 # Load environment-specific config (exits if required env vars are missing)
 from tests.acceptance._config import (
+from talos.executor.constants import WORKER_IMAGE
     GITLAB_URL, PILOT_REPO, PILOT_PID, RESULTS_FILE, KANBAN_DB, TALOS_HOME, REPO_DIR,
 )
 
 os.environ.setdefault("TALOS_GITLAB_ADMIN_TOKEN", os.environ.get("TALOS_GITLAB_ADMIN_TOKEN", ""))
 os.environ.setdefault("TALOS_ES_URL", "http://localhost:9200")
-os.environ.setdefault("TALOS_WORKER_IMAGE", "hermes-worker:latest")
+os.environ.setdefault("TALOS_WORKER_IMAGE", WORKER_IMAGE)
 
 def db_conn():
     conn = sqlite3.connect(KANBAN_DB)
@@ -83,7 +84,7 @@ def simulate_container(tid, run_id, result_json=None, work_files=None, sleep=600
     parts.append(f"sleep {sleep}")
     cmd = " && ".join(parts)
     r = subprocess.run(["docker", "run", "-d", "--name", cname, "--entrypoint", "sh",
-                         "hermes-worker:latest", "-c", cmd],
+                         WORKER_IMAGE, "-c", cmd],
                         capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         print(f"  docker run failed: {r.stderr[:300]}")

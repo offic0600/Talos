@@ -14,6 +14,7 @@ from pathlib import Path
 
 # Load environment-specific config (exits if required env vars are missing)
 from tests.acceptance._config import (
+from talos.executor.constants import WORKER_IMAGE
     GITLAB_URL, PILOT_REPO, PILOT_PID, RESULTS_FILE, KANBAN_DB, TALOS_HOME, REPO_DIR,
     HERMES_HOME, HERMES_VENV_PYTHON, HERMES_AGENT_SRC,
 )
@@ -205,7 +206,7 @@ def test_M1():
         "TALOS_GITLAB_ADMIN_TOKEN": GITLAB_TOKEN,
         "TALOS_ES_URL": "http://localhost:9200",
         "TALOS_HOME": TALOS_HOME,
-        "TALOS_WORKER_IMAGE": "hermes-worker:latest",
+        "TALOS_WORKER_IMAGE": WORKER_IMAGE,
         "PYTHONPATH": f"{REPO_DIR}:{HERMES_AGENT_SRC}",
         "HERMES_HOME": str(HERMES_HOME),
     })

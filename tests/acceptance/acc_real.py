@@ -134,7 +134,7 @@ def dispatch_and_simulate(tid, result_json=None, work_files=None):
 def create_container_with_result(tid, run_id, result_json=None, work_files=None):
     cname = f"hermes-worker-{tid}-{run_id}"
     subprocess.run(["docker", "run", "-d", "--name", cname, "--entrypoint", "sh",
-                     "hermes-worker:latest", "-c", "mkdir -p /task/out /work && sleep 600"],
+                     WORKER_IMAGE, "-c", "mkdir -p /task/out /work && sleep 600"],
                     capture_output=True, text=True, timeout=60)
     if result_json is not None:
         tmpf = f"/tmp/result_{tid}_{run_id}.json"
@@ -771,6 +771,7 @@ def main():
 import sys; sys.path.insert(0, "{REPO_DIR}")
 sys.path.insert(0, "{Path.home() / '.hermes' / 'hermes-agent'}")
 from acc_real import ALL_TESTS
+from talos.executor.constants import WORKER_IMAGE
 ALL_TESTS["{tid}"]()
 """
             r = subprocess.run(

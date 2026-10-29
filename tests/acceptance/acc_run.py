@@ -20,11 +20,12 @@ os.environ.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
 
 # Load environment-specific config (exits if required env vars are missing)
 from tests.acceptance._config import (
+from talos.executor.constants import WORKER_IMAGE
     GITLAB_URL, PILOT_REPO, PILOT_PID, RESULTS_FILE, KANBAN_DB, TALOS_HOME, REPO_DIR,
 )
 
 os.environ.setdefault("TALOS_ES_URL", "http://localhost:9200")
-os.environ.setdefault("TALOS_WORKER_IMAGE", "hermes-worker:latest")
+os.environ.setdefault("TALOS_WORKER_IMAGE", WORKER_IMAGE)
 
 GITLAB_ADMIN_TOKEN = os.environ.get("TALOS_GITLAB_ADMIN_TOKEN", "")
 ES_URL = os.environ["TALOS_ES_URL"]
@@ -150,7 +151,7 @@ def simulate_worker_container(task_id, run_id, result_json=None, work_files=None
             docker_cmd.extend(["-v", m])
     
     docker_cmd.extend([
-        os.environ.get("TALOS_WORKER_IMAGE", "hermes-worker:latest"),
+        WORKER_IMAGE,
         "-c", cmd_str,
     ])
     

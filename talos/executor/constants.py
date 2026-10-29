@@ -88,8 +88,10 @@ WORKER_PREFIX = "hermes-worker-"
 MAX_SUBTASKS = int(os.environ.get("TALOS_MAX_SUBTASKS", "10"))
 
 #: Worker image.  Default changed in v2.1 §11 (#9) to match the actual
-#: image built/used by hermes-agent.
-WORKER_IMAGE = os.environ.get("TALOS_WORKER_IMAGE", "hermes-worker:latest")
+#: image built/used by hermes-agent.  v1.4 §7.5: removed :latest dependency —
+#: the default now points to the concrete image tag that the executor
+#: self-check validates against.
+WORKER_IMAGE = os.environ.get("TALOS_WORKER_IMAGE", "hermes-worker:449fae030aa6")
 
 #: Container-internal HERMES_HOME.
 CONTAINER_HH = "/tmp/hermes-worker-home"
