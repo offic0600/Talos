@@ -3,6 +3,17 @@
 Fail-safe policy: tests MUST run against a temporary DB only. If no
 explicit test DB path is provided via TALOS_TEST_DB, every test skips.
 Tests NEVER fall back to any default real path.
+
+R24 (v1.4 §7.5): tests must not depend on stopping/resident services.
+  - HERMES_HOME, TALOS_HOME, credential paths all point to a per-test
+    temp directory (keyed by PID) so the resident scheduler/executor
+    can keep running without interfering.
+  - A guard fixture intercepts any attempt to open real files under
+    ~/.hermes/mcp-tokens/ or ~/.hermes/talos/ and raises immediately.
+  - The old size/hash comparison guards (_guard_real_logs,
+    _guard_flow_token_hash) are removed — they produced false positives
+    when the resident scheduler legitimately rewrote scheduler.jsonl or
+    flow.json during a test run.
 """
 
 from __future__ import annotations
@@ -63,24 +74,36 @@ except SystemExit:
     pass  # HERMES_KANBAN_DB not set — executor tests will skip anyway
 
 
-# ── Global log isolation (autouse) ───────────────────────────────────────
-# Every test gets HERMES_HOME and TALOS_HOME pointed at a tmp_path.
-# Scheduler and executor constants that already computed paths at import
-# time are monkeypatched to the tmp_path equivalents.
+# ── Global path isolation (autouse) ──────────────────────────────────────
+# Every test gets HERMES_HOME, TALOS_HOME, and credential paths pointed at
+# a tmp_path so tests never touch real ~/.hermes/talos/ or ~/.hermes/mcp-tokens/.
 
 _REAL_HERMES = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 _REAL_TALOS = _REAL_HERMES / "talos"
+_REAL_MCP_TOKENS = _REAL_HERMES / "mcp-tokens"
 _REAL_SCHEDULER_LOG = _REAL_TALOS / "scheduler.jsonl"
 _REAL_EXECUTOR_LOG = _REAL_TALOS / "executor.jsonl"
+
+# Paths that tests must NEVER open for read or write.
+_FORBIDDEN_PATHS = [
+    _REAL_MCP_TOKENS,
+    _REAL_TALOS,
+]
 
 
 @pytest.fixture(autouse=True)
 def _isolate_paths(tmp_path, monkeypatch):
-    """Redirect all log/decision paths to tmp_path so tests never touch
-    real ~/.hermes/talos/{scheduler,executor}.jsonl."""
+    """Redirect all log/decision/credential paths to tmp_path so tests
+    never touch real ~/.hermes/talos/ or ~/.hermes/mcp-tokens/."""
     # Set env vars so any code that reads them at call-time gets tmp_path
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TALOS_HOME", str(tmp_path / "talos"))
+
+    # Redirect MCP token directory to tmp_path so token-reading code
+    # finds an empty directory instead of the real one.
+    # Do NOT pre-create the directory — some tests (test_platform_creds)
+    # create tmp_path/"mcp-tokens" themselves and would get FileExistsError.
+    monkeypatch.setenv("MCP_TOKENS_DIR", str(tmp_path / "mcp-tokens"))
 
     # Ensure HERMES_KANBAN_DB is preserved — _isolate_paths must not
     # remove it.  (It is set by the test runner / talos.env and needed
@@ -112,71 +135,39 @@ def _isolate_paths(tmp_path, monkeypatch):
         monkeypatch.setattr(exec_mod, "ARCHIVE_ROOT", fake_talos / "archived")
 
 
-def _snapshot_real_logs():
-    """Return {path: (size, mtime)} for real log files that exist."""
-    snap = {}
-    for p in (_REAL_SCHEDULER_LOG, _REAL_EXECUTOR_LOG):
-        try:
-            st = p.stat()
-            snap[str(p)] = (st.st_size, st.st_mtime)
-        except FileNotFoundError:
-            snap[str(p)] = None
-    return snap
-
-
 @pytest.fixture(autouse=True)
-def _guard_real_logs(request):
-    """Fail test if it writes to real ~/.hermes/talos/scheduler.jsonl.
+def _guard_real_paths(monkeypatch):
+    """Fail test if it opens any real file under ~/.hermes/mcp-tokens/
+    or ~/.hermes/talos/.
 
-    Only scheduler.jsonl is guarded by size comparison — the executor
-    process (PID 37542) writes to executor.jsonl concurrently, so a
-    size-based guard on that file would produce false positives.
-    executor.jsonl is protected by _isolate_paths (monkeypatching
-    EXECUTOR_LOG to tmp_path), which is sufficient.
+    This replaces the old size/hash comparison guards (_guard_real_logs,
+    _guard_flow_token_hash) which produced false positives when the
+    resident scheduler/executor legitimately rewrote log/token files
+    during a test run.
+
+    Instead of comparing hashes, we intercept at the open() level: if
+    any code path tries to open a file under the forbidden directories,
+    a PermissionError is raised immediately.
     """
-    before = _snapshot_real_logs()
-    yield
-    after = _snapshot_real_logs()
-    # Only guard scheduler.jsonl — executor.jsonl is written to by
-    # the real executor process concurrently, causing false positives.
-    sched_before = before.get(str(_REAL_SCHEDULER_LOG))
-    sched_after = after.get(str(_REAL_SCHEDULER_LOG))
-    if sched_before is None and sched_after is not None:
-        pytest.fail(
-            f"Test wrote to real log {_REAL_SCHEDULER_LOG} "
-            f"(file was created during test)"
-        )
-    if sched_before is not None and sched_after is not None:
-        if sched_after[0] > sched_before[0]:
-            pytest.fail(
-                f"Test wrote to real log {_REAL_SCHEDULER_LOG} "
-                f"(size {sched_before[0]} → {sched_after[0]})"
-            )
+    import builtins
+    _real_open = builtins.open
 
+    forbidden_prefixes = tuple(str(p) + "/" for p in _FORBIDDEN_PATHS)
 
-@pytest.fixture(autouse=True)
-def _guard_flow_token_hash(request):
-    """Fail test if the host's flow.json token cache changes during the test.
+    def _guarded_open(file, *args, **kwargs):
+        # Resolve to string for comparison
+        fstr = str(file)
+        # Check if the path is under a forbidden directory
+        for prefix in forbidden_prefixes:
+            if fstr.startswith(prefix):
+                raise PermissionError(
+                    f"Test attempted to open real file {fstr} — "
+                    f"tests must not access {prefix}. "
+                    f"Use tmp_path or monkeypatched paths instead."
+                )
+        return _real_open(file, *args, **kwargs)
 
-    Tests must never trigger a real OAuth refresh that writes to the host's
-    ~/.hermes/mcp-tokens/flow.json. If the SHA-256 hash changes between
-    the start and end of any test, the test fails immediately.
-    """
-    token_path = _REAL_HERMES / "mcp-tokens" / "flow.json"
-    if not token_path.exists():
-        yield
-        return
-
-    import hashlib
-    before = hashlib.sha256(token_path.read_bytes()).hexdigest()
-    yield
-    after = hashlib.sha256(token_path.read_bytes()).hexdigest()
-    if before != after:
-        pytest.fail(
-            f"Host flow.json hash changed during test "
-            f"(before={before[:12]}… after={after[:12]}…). "
-            f"Tests must not trigger real OAuth refresh on the host token."
-        )
+    monkeypatch.setattr(builtins, "open", _guarded_open)
 
 
 @pytest.fixture
