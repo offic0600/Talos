@@ -653,6 +653,39 @@ def make_spawn_fn():
         # Mint credentials (§9)
         creds = mint_credentials(task, decl.credentials, repo_url, tdir)
 
+        # P2: If the skill declares credentials: gitlab but mint failed,
+        # block the task immediately and return None. This releases the
+        # concurrency slot instead of holding it for ~3 minutes during
+        # GitLab API retries.
+        needs_gitlab = any(
+            getattr(c, "kind", c.get("kind", "") if isinstance(c, dict) else "") == "gitlab"
+            for c in getattr(decl, "credentials", [])
+        )
+        if needs_gitlab and not creds.get("git_token"):
+            log_event("error", task_id=task.id, run_id=run_id,
+                      msg="GitLab token mint failed; blocking task to release concurrency slot")
+            try:
+                from hermes_cli import kanban_db_connect as kbc
+                from hermes_cli import kanban_db as kb
+                from talos.executor.constants import EXECUTOR_AUTHOR
+                with kbc.connect() as conn:
+                    reason = "GitLab 令牌申请失败（P2：立即释放并发名额）"
+                    kb.block_task(
+                        conn, task.id,
+                        reason=reason,
+                        kind="capability",
+                        expected_run_id=run_id,
+                    )
+                    kb.add_comment(
+                        conn, task.id,
+                        author=EXECUTOR_AUTHOR,
+                        body=f"[执行器] {reason}",
+                    )
+            except Exception as e:
+                log_event("error", task_id=task.id, run_id=run_id,
+                          msg=f"P2 block_task failed: {e}")
+            return None
+
         # Write context.md (§5.3)
         context_md = _build_context_md(task, decl)
         (tdir / "context.md").write_text(context_md, encoding="utf-8")
