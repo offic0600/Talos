@@ -104,6 +104,42 @@ def _launchctl_pid(label):
     return None
 
 
+def _last_renew_success():
+    """Find the timestamp of the most recent flow_token_refreshed event.
+
+    Returns Beijing time string, or None if no success found.
+    """
+    for log_path in (SCHEDULER_LOG, EXECUTOR_LOG):
+        if not log_path.exists():
+            continue
+        latest_ts = None
+        with open(log_path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    if d.get("kind") == "flow_token_refreshed":
+                        ts = d.get("ts")
+                        if ts and (latest_ts is None or ts > latest_ts):
+                            latest_ts = ts
+                except (json.JSONDecodeError, KeyError):
+                    continue
+        if latest_ts is not None:
+            return datetime.fromtimestamp(
+                latest_ts, tz=timezone(timedelta(hours=8))
+            ).strftime("%Y-%m-%d %H:%M:%S CST")
+    return None
+
+
+def _consecutive_renew_failures():
+    """Read the consecutive failure count from the state file."""
+    state_path = TALOS_HOME / "token_refresh_state.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        return state.get("consecutive_failures", 0)
+    except (OSError, json.JSONDecodeError):
+        return 0
+
+
 def _count_tasks_by_status():
     """Count tasks by status from kanban DB (read-only)."""
     if not KANBAN_DB.exists():
@@ -176,6 +212,10 @@ def collect():
     scheduler_pid = _launchctl_pid("com.talos.scheduler")
     executor_pid = _launchctl_pid("com.talos.executor")
 
+    # Token renewal status (评审二.6)
+    last_renew_success = _last_renew_success()
+    consecutive_renew_failures = _consecutive_renew_failures()
+
     snapshot = {
         "ts": now_str,
         "hour_start": datetime.fromtimestamp(hour_start, tz=timezone(timedelta(hours=8))).strftime("%H:00"),
@@ -186,6 +226,8 @@ def collect():
         "executor_ticks": executor_ticks,
         "errors_new": executor_errors + scheduler_errors,
         "token_renewal_failed_new": token_failures,
+        "last_renew_success": last_renew_success,
+        "consecutive_renew_failures": consecutive_renew_failures,
         "ready_tasks": status_counts.get("ready", 0),
         "running_tasks": status_counts.get("running", 0),
         "blocked_tasks": status_counts.get("blocked", 0),

@@ -5,11 +5,16 @@ server side. The MCP SDK only refreshes AFTER expiry. So we must
 proactively pre-expire the local cache to trigger refresh while the
 real token is still server-valid.
 
-Public API: ensure_flow_token_fresh(min_remaining_s) -> bool
+Public API: ensure_flow_token_fresh(min_remaining_s, role=...) -> bool
+
+Step 2 (评审二): added role-based log routing, expanded exception unwrapping,
+diagnostic fields, success events, failure recovery (marker restore), and
+consecutive-failure single alert.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -104,19 +109,151 @@ def _remaining(data: dict) -> float:
 
 
 def _sha256(path: Path) -> str:
-    import hashlib
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-# ── Default log function ─────────────────────────────────────────────────
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
-def _default_log(kind: str, **kw: Any) -> None:
-    """Log to executor.jsonl via talos.executor.constants.log_event."""
+
+# ── Role-based log routing (评审二.1) ────────────────────────────────────
+
+def _make_log_fn(role: str) -> Callable[..., None]:
+    """Create a log function that routes to the correct log file based on role.
+
+    scheduler → scheduler.jsonl (via talos.scheduler.constants.log_event)
+    executor  → executor.jsonl  (via talos.executor.constants.log_event)
+    script    → stdout + executor.jsonl
+    """
+    def _log(kind: str, **kw: Any) -> None:
+        kw["role"] = role
+        kw.setdefault("pid", os.getpid())
+        try:
+            if role == "scheduler":
+                from talos.scheduler.constants import log_event
+                log_event(kind, **kw)
+            else:
+                from talos.executor.constants import log_event
+                log_event(kind, **kw)
+                if role == "script":
+                    # Also print to stdout for manual scripts
+                    print(f"[{kind}] {json.dumps(kw, ensure_ascii=False, default=str)}")
+        except Exception:
+            pass  # best-effort
+
+    return _log
+
+
+# ── Exception unwrapping (评审二.2) ──────────────────────────────────────
+
+def _unwrap_exceptions(exc: BaseException) -> list[dict]:
+    """Recursively unwrap ExceptionGroup / __cause__ / __context__ chains.
+
+    Returns a list of dicts, each with:
+    - type: full exception type name (e.g. tools.mcp_oauth.RefreshFenceTimeout)
+    - message: redacted + truncated to 300 chars
+    - http_status: HTTP status code if available (int or None)
+    - error_code: error code from response JSON if available (e.g. invalid_grant)
+
+    Never includes access_token, refresh_token, or Authorization headers.
+    """
+    from talos.executor.redact import redact_string
+
+    results: list[dict] = []
+    _seen: set[int] = set()
+
+    def _walk(e: BaseException) -> None:
+        if id(e) in _seen:
+            return
+        _seen.add(id(e))
+
+        entry: dict[str, Any] = {
+            "type": type(e).__module__ + "." + type(e).__qualname__,
+            "message": redact_string(str(e))[:300],
+            "http_status": None,
+            "error_code": None,
+        }
+
+        # Extract HTTP status and error code from common exception shapes
+        # httpx.HTTPStatusError has .response
+        resp = getattr(e, "response", None)
+        if resp is not None:
+            status = getattr(resp, "status_code", None)
+            if status is not None:
+                entry["http_status"] = int(status)
+            # Try to get error code from response JSON
+            try:
+                body = resp.json() if hasattr(resp, "json") else {}
+                if isinstance(body, dict):
+                    err = body.get("error")
+                    if err:
+                        entry["error_code"] = redact_string(str(err))[:100]
+            except Exception:
+                pass
+
+        results.append(entry)
+
+        # Recurse into ExceptionGroup subexceptions
+        if isinstance(e, ExceptionGroup):
+            for sub in e.exceptions:
+                _walk(sub)
+
+        # Recurse into __cause__ and __context__
+        if e.__cause__ is not None and e.__cause__ is not e:
+            _walk(e.__cause__)
+        if e.__context__ is not None and e.__context__ is not e:
+            _walk(e.__context__)
+
+    _walk(exc)
+    return results
+
+
+# ── Consecutive failure state (评审二.6) ─────────────────────────────────
+
+_STATE_FILE_NAME = "token_refresh_state.json"
+
+
+def _state_file_path() -> Path:
+    """Path to the cross-process consecutive-failure state file.
+
+    Stored in TALOS_HOME so it survives process restarts.
+    """
+    talos_home = Path(os.environ.get("TALOS_HOME", os.path.expanduser("~/.hermes/talos")))
+    return talos_home / _STATE_FILE_NAME
+
+
+def _read_failure_state() -> dict:
+    """Read the consecutive failure state."""
     try:
-        from talos.executor.constants import log_event
-        log_event(kind, **kw)
-    except Exception:
-        pass  # best-effort
+        return json.loads(_state_file_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"consecutive_failures": 0, "alert_sent": False}
+
+
+def _write_failure_state(state: dict) -> None:
+    """Write the consecutive failure state (atomic)."""
+    path = _state_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    tmp.rename(path)
+
+
+def _record_success() -> None:
+    """Reset failure state on success."""
+    _write_failure_state({"consecutive_failures": 0, "alert_sent": False})
+
+
+def _record_failure_and_check_alert(log_fn: Callable) -> bool:
+    """Increment failure count; return True if this is the first failure
+    in a new streak (alert should be sent)."""
+    state = _read_failure_state()
+    state["consecutive_failures"] = state.get("consecutive_failures", 0) + 1
+    should_alert = not state.get("alert_sent", False)
+    if should_alert:
+        state["alert_sent"] = True
+    _write_failure_state(state)
+    return should_alert
 
 
 # ── Public API ───────────────────────────────────────────────────────────
@@ -124,64 +261,91 @@ def _default_log(kind: str, **kw: Any) -> None:
 def ensure_flow_token_fresh(
     min_remaining_s: float,
     *,
-    log_fn: Callable[..., None] = _default_log,
+    role: str = "executor",
+    log_fn: Callable[..., None] | None = None,
 ) -> bool:
     """Ensure the Flow token has at least ``min_remaining_s`` seconds left.
 
-    If the token already has enough remaining time, returns True immediately.
-    Otherwise, proactively pre-expires the local cache to trigger the SDK's
-    refresh mechanism BEFORE the server-side access token actually expires
-    (the refresh token only works while the access token is still valid).
+    If the token already has enough remaining time, returns True immediately
+    (no log entry — avoids per-tick spam).
 
-    Steps:
-      1. Read remaining time. If >= min_remaining_s, return True.
-      2. Acquire the cross-process refresh fence.
-      3. Re-read remaining (another process may have refreshed). If enough, return True.
-      4. Pre-expire: rewrite flow.json with expires_at = now - 1, preserving
-         all other fields. Atomic write (temp + rename).
-      5. Call invalidate_if_disk_changed so SDK reloads from disk.
-      6. Send a read-only Flow request — SDK sees expired token, uses
-         refresh_token while it's still server-valid.
-      7. Re-read flow.json: if expires_at is newer AND sha256 changed → success.
-         Otherwise log flow_token_refresh_failed and return False.
+    Otherwise, proactively pre-expires the local cache to trigger the SDK's
+    refresh mechanism BEFORE the server-side access token actually expires.
+
+    Args:
+        min_remaining_s: Minimum remaining seconds required.
+        role: "scheduler", "executor", or "script" — determines log routing.
+        log_fn: Override log function (for tests). If None, uses role-based routing.
 
     Returns:
         True if the token is fresh enough (was already, or refreshed successfully).
         False if refresh was needed but failed.
 
-    Token values never appear in logs — only timestamps, sha256 prefixes, and booleans.
+    Diagnostic fields (评审二.3): fence_wait_ms, invalidated, trigger_ms,
+    old_expires_at, new_expires_at, now, sha_changed.
+
+    Success event (评审二.4): flow_token_refreshed.
+    Failure recovery (评审二.5): restore pre-expired content on failure.
+    Consecutive alert (评审二.6): alert once per failure streak.
     """
+    if log_fn is None:
+        log_fn = _make_log_fn(role)
+
     path = _token_path()
     data = _read_token(path)
     if data is None:
         log_fn("flow_token_refresh_failed",
                msg="flow.json not found or unreadable")
+        if _record_failure_and_check_alert(log_fn):
+            log_fn("flow_token_renewal_alert",
+                   msg="连续令牌续期失败，需要人工执行 hermes mcp reauth flow",
+                   consecutive_failures=_read_failure_state().get("consecutive_failures", 0))
         return False
 
-    # Step 1: sufficient remaining → done
+    # Step 1: sufficient remaining → done (no log to avoid per-tick spam)
     if _remaining(data) >= min_remaining_s:
         return True
 
     old_expires = data.get("expires_at", 0)
     old_sha = _sha256(path)
+    original_bytes = path.read_bytes()  # for failure recovery (评审二.5)
 
     # Step 2: acquire fence (to serialize with other processes)
+    fence_start = time.time()
     try:
         fd = asyncio.run(_acquire_fence(path))
     except Exception as e:
+        fence_wait_ms = round((time.time() - fence_start) * 1000, 1)
         log_fn("flow_token_refresh_failed",
-               msg=f"refresh fence acquisition failed: {e}")
+               msg="refresh fence acquisition failed",
+               fence_wait_ms=fence_wait_ms,
+               exceptions=_unwrap_exceptions(e))
+        if _record_failure_and_check_alert(log_fn):
+            log_fn("flow_token_renewal_alert",
+                   msg="连续令牌续期失败，需要人工执行 hermes mcp reauth flow",
+                   consecutive_failures=_read_failure_state().get("consecutive_failures", 0))
         return False
+
+    fence_wait_ms = round((time.time() - fence_start) * 1000, 1)
+
+    marker_sha: Optional[str] = None  # sha after pre-expire write
 
     try:
         # Step 3: re-read after fence — another process may have refreshed
         data = _read_token(path)
         if data is not None and _remaining(data) >= min_remaining_s:
+            # Another process refreshed while we waited for the fence
+            _record_success()
             return True
 
         if data is None:
             log_fn("flow_token_refresh_failed",
-                   msg="flow.json disappeared after fence")
+                   msg="flow.json disappeared after fence",
+                   fence_wait_ms=fence_wait_ms)
+            if _record_failure_and_check_alert(log_fn):
+                log_fn("flow_token_renewal_alert",
+                       msg="连续令牌续期失败，需要人工执行 hermes mcp reauth flow",
+                       consecutive_failures=_read_failure_state().get("consecutive_failures", 0))
             return False
 
         # Step 4: pre-expire the local cache, preserving all other fields
@@ -189,9 +353,16 @@ def ensure_flow_token_fresh(
         pre_expired["expires_at"] = time.time() - 1
         try:
             _atomic_write_json(path, pre_expired, mode=0o600)
+            marker_sha = _sha256(path)
         except Exception as e:
             log_fn("flow_token_refresh_failed",
-                   msg=f"pre-expire write failed: {e}")
+                   msg="pre-expire write failed",
+                   fence_wait_ms=fence_wait_ms,
+                   exceptions=_unwrap_exceptions(e))
+            if _record_failure_and_check_alert(log_fn):
+                log_fn("flow_token_renewal_alert",
+                       msg="连续令牌续期失败，需要人工执行 hermes mcp reauth flow",
+                       consecutive_failures=_read_failure_state().get("consecutive_failures", 0))
             return False
 
     finally:
@@ -200,42 +371,122 @@ def ensure_flow_token_fresh(
         _release_fence(fd)
 
     # Steps 5+6: invalidate SDK cache AND send read-only request
-    # in the SAME event loop — the SDK provider's async state
-    # (locks, http connections) breaks across separate asyncio.run calls.
-    # The SDK will acquire the refresh fence itself during _refresh_token.
+    trigger_start = time.time()
     trigger_error = None
+    invalidated = False
     try:
         async def _invalidate_and_trigger():
-            await _invalidate_cache()
+            nonlocal invalidated
+            invalidated = await _invalidate_cache()
             await _trigger_flow_request()
         asyncio.run(_invalidate_and_trigger())
     except Exception as e:
         trigger_error = e
-        # SDK might have refreshed before the error (e.g. the request
-        # triggered refresh but then failed for another reason)
+        # SDK might have refreshed before the error
+
+    trigger_ms = round((time.time() - trigger_start) * 1000, 1)
 
     # Step 7: verify refresh succeeded
-    # Success requires: new expires_at is in the future (not just > old_expires,
-    # which could be a pre-expired value) AND sha256 changed.
     new_data = _read_token(path)
     if new_data is None:
         log_fn("flow_token_refresh_failed",
-               msg="flow.json unreadable after refresh attempt")
+               msg="flow.json unreadable after refresh attempt",
+               fence_wait_ms=fence_wait_ms,
+               invalidated=invalidated,
+               trigger_ms=trigger_ms,
+               old_expires_at=old_expires,
+               now=time.time(),
+               exceptions=_unwrap_exceptions(trigger_error) if trigger_error else None)
+        _attempt_marker_restore(path, original_bytes, marker_sha, log_fn)
+        if _record_failure_and_check_alert(log_fn):
+            log_fn("flow_token_renewal_alert",
+                   msg="连续令牌续期失败，需要人工执行 hermes mcp reauth flow",
+                   consecutive_failures=_read_failure_state().get("consecutive_failures", 0))
         return False
 
     new_expires = new_data.get("expires_at", 0)
     new_sha = _sha256(path)
     now = time.time()
+    sha_changed = new_sha != old_sha
 
-    if new_expires > now and new_sha != old_sha:
+    if new_expires > now and sha_changed:
+        # Success! (评审二.4)
+        log_fn("flow_token_refreshed",
+               fence_wait_ms=fence_wait_ms,
+               invalidated=invalidated,
+               trigger_ms=trigger_ms,
+               old_expires_at=old_expires,
+               new_expires_at=new_expires,
+               now=now,
+               sha_changed=sha_changed)
+        _record_success()
         return True
 
+    # Failure (评审二.2 + 评审二.3)
     log_fn("flow_token_refresh_failed",
            msg="expires_at not in the future or sha256 unchanged after refresh attempt; "
                "需要人工执行 hermes mcp reauth flow",
-           extra={"old_expires_at": old_expires,
-                  "new_expires_at": new_expires,
-                  "now": now,
-                  "sha_changed": new_sha != old_sha,
-                  "trigger_error": str(trigger_error) if trigger_error else None})
+           fence_wait_ms=fence_wait_ms,
+           invalidated=invalidated,
+           trigger_ms=trigger_ms,
+           old_expires_at=old_expires,
+           new_expires_at=new_expires,
+           now=now,
+           sha_changed=sha_changed,
+           exceptions=_unwrap_exceptions(trigger_error) if trigger_error else None)
+
+    # 评审二.5: attempt marker restore
+    _attempt_marker_restore(path, original_bytes, marker_sha, log_fn)
+
+    # 评审二.6: consecutive failure alert
+    if _record_failure_and_check_alert(log_fn):
+        log_fn("flow_token_renewal_alert",
+               msg="连续令牌续期失败，需要人工执行 hermes mcp reauth flow",
+               consecutive_failures=_read_failure_state().get("consecutive_failures", 0))
     return False
+
+
+def _attempt_marker_restore(
+    path: Path,
+    original_bytes: bytes,
+    marker_sha: Optional[str],
+    log_fn: Callable,
+) -> None:
+    """Protection 1 (评审二.5): restore original content on failure.
+
+    Only restore if the file's current sha256 equals marker_sha (i.e. nobody
+    else has written since our pre-expire). If someone else changed it, leave
+    it alone.
+    """
+    if marker_sha is None:
+        log_fn("flow_token_marker_restored",
+               restored=False,
+               reason="marker_sha is None (pre-expire write did not complete)")
+        return
+
+    try:
+        current_sha = _sha256(path)
+    except OSError:
+        log_fn("flow_token_marker_restored",
+               restored=False,
+               reason="cannot read file to compute current sha256")
+        return
+
+    if current_sha != marker_sha:
+        log_fn("flow_token_marker_restored",
+               restored=False,
+               reason="file was modified by another process after our pre-expire write")
+        return
+
+    # File is still our marker — restore original content atomically
+    try:
+        tmp = path.with_suffix(".restore.tmp")
+        tmp.write_bytes(original_bytes)
+        tmp.rename(path)
+        log_fn("flow_token_marker_restored",
+               restored=True,
+               reason="restored original content before pre-expire")
+    except Exception as e:
+        log_fn("flow_token_marker_restored",
+               restored=False,
+               reason=f"restore write failed: {e}")

@@ -82,7 +82,7 @@ def main():
     print()
 
     from talos.flow.token import ensure_flow_token_fresh
-    result = ensure_flow_token_fresh(min_remaining)
+    result = ensure_flow_token_fresh(min_remaining, role="script")
 
     after = _stat(token_path)
     print(f"After:")

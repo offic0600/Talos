@@ -57,7 +57,7 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
     # Proactive token refresh: ensure Flow token has ≥ 600s before any Flow calls
     try:
         from talos.flow.token import ensure_flow_token_fresh
-        token_ok = ensure_flow_token_fresh(600)
+        token_ok = ensure_flow_token_fresh(600, role="scheduler")
         if not token_ok:
             log_event("token_refresh_skipped",
                       msg="Flow token refresh failed; skipping Flow-dependent steps this tick")

@@ -91,7 +91,7 @@ def check_flow_token_expiry(decl, token_data: dict) -> dict:
               extra={"remaining_s": int(remaining), "required_s": required_remaining})
 
     from talos.flow.token import ensure_flow_token_fresh
-    refresh_ok = ensure_flow_token_fresh(required_remaining)
+    refresh_ok = ensure_flow_token_fresh(required_remaining, role="executor")
 
     if not refresh_ok:
         # Refresh failed — "not enough" becomes the fallback error
