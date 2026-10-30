@@ -5,7 +5,7 @@ explicit test DB path is provided via TALOS_TEST_DB, every test skips.
 Tests NEVER fall back to any default real path.
 
 R24 (v1.4 §7.5): tests must not depend on stopping/resident services.
-  - HERMES_HOME, TALOS_HOME, HERMES_KANBAN_DB, MCP_TOKENS_DIR all point
+  - HERMES_HOME, TALOS_HOME, HERMES_KANBAN_DB, TALOS_MCP_TOKENS_DIR all point
     to a session-level temp directory (keyed by PID) so the resident
     scheduler/executor can keep running without interfering.
   - An audit hook (sys.addaudithook) intercepts ALL file access patterns
@@ -61,7 +61,7 @@ if not _hermes_dir:
 sys.path.insert(0, str(Path(_hermes_dir).resolve()))  # type: ignore[arg-type]
 
 # ── Session-level temp dir + env vars (BEFORE any talos import) ──────────
-# Per 评审一.1: set HERMES_KANBAN_DB / HERMES_HOME / MCP_TOKENS_DIR to a
+# Per 评审一.1: set HERMES_KANBAN_DB / HERMES_HOME / TALOS_MCP_TOKENS_DIR to a
 # session-level temp directory BEFORE importing any talos module, so that
 # module-level constants (scheduler/constants.py:69, executor/constants.py:72)
 # resolve to the temp path at import time.
@@ -73,7 +73,7 @@ _SESSION_TALOS_HOME.mkdir(parents=True, exist_ok=True)
 os.environ["HERMES_HOME"] = str(_SESSION_TMP)
 os.environ["TALOS_HOME"] = str(_SESSION_TALOS_HOME)
 os.environ["HERMES_KANBAN_DB"] = str(_SESSION_KANBAN_DB)
-os.environ["MCP_TOKENS_DIR"] = str(_SESSION_TMP / "mcp-tokens")
+os.environ["TALOS_MCP_TOKENS_DIR"] = str(_SESSION_TMP / "mcp-tokens")
 os.environ["TALOS_WORKER_PREFIX"] = "talos-test-"
 
 # ── Create kanban schema via kernel public API (评审一.2) ─────────────────
@@ -170,7 +170,7 @@ def _isolate_paths(tmp_path, monkeypatch):
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TALOS_HOME", str(tmp_path / "talos"))
-    monkeypatch.setenv("MCP_TOKENS_DIR", str(tmp_path / "mcp-tokens"))
+    monkeypatch.setenv("TALOS_MCP_TOKENS_DIR", str(tmp_path / "mcp-tokens"))
 
     # Point HERMES_KANBAN_DB at the session-level temp DB so code that
     # reads the env var at call-time (not import-time) also gets the
