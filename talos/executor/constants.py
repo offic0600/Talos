@@ -80,8 +80,9 @@ GITLAB_ADMIN_TOKEN = os.environ.get("TALOS_GITLAB_ADMIN_TOKEN", "")
 #: ES URL for trace forwarding (§10).
 ES_URL = os.environ.get("TALOS_ES_URL", "")
 
-#: Worker container name prefix.
-WORKER_PREFIX = "hermes-worker-"
+#: Worker container name prefix.  Tests set TALOS_WORKER_PREFIX=talos-test-
+#: so test containers never collide with production containers.
+WORKER_PREFIX = os.environ.get("TALOS_WORKER_PREFIX", "hermes-worker-")
 
 #: Maximum subtasks a task can create from result.json (P0: prevent unbounded
 #: task creation by containers). Override via TALOS_MAX_SUBTASKS env var.

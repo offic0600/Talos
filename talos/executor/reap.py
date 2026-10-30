@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from talos.executor import constants as _const
 from talos.executor.constants import container_name, log_event, task_dir
 from talos.executor.credentials import revoke_gitlab_token
 
@@ -112,7 +113,7 @@ def list_exited_containers() -> list[dict]:
         result = subprocess.run(
             [
                 "docker", "ps", "-a",
-                "--filter", "name=hermes-worker-",
+                "--filter", f"name={_const.WORKER_PREFIX}",
                 "--filter", "status=exited",
                 "--format", "{{.Names}}",
             ],
@@ -144,7 +145,7 @@ def list_running_containers() -> list[dict]:
         result = subprocess.run(
             [
                 "docker", "ps",
-                "--filter", "name=hermes-worker-",
+                "--filter", f"name={_const.WORKER_PREFIX}",
                 "--format", "{{.Names}}",
             ],
             capture_output=True, text=True, timeout=15,

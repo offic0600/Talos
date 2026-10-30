@@ -50,11 +50,11 @@ def test_collect_preexisting_out_dir():
     """collect() must write result.json to out_dir/ not out_dir/out/ when
     out_dir already exists."""
     from talos.executor.collect import collect, task_dir
-    from talos.executor.constants import TASKS_ROOT
+    from talos.executor.constants import TASKS_ROOT, container_name
 
     tid = f"t_cp_{uuid.uuid4().hex[:8]}"
     run_id = 9999
-    cname = f"hermes-worker-{tid}-{run_id}"
+    cname = container_name(tid, run_id)
 
     # Clean up any previous state (safety net, shouldn't be needed with uuid)
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=10)

@@ -5,15 +5,22 @@ explicit test DB path is provided via TALOS_TEST_DB, every test skips.
 Tests NEVER fall back to any default real path.
 
 R24 (v1.4 §7.5): tests must not depend on stopping/resident services.
-  - HERMES_HOME, TALOS_HOME, credential paths all point to a per-test
-    temp directory (keyed by PID) so the resident scheduler/executor
-    can keep running without interfering.
-  - A guard fixture intercepts any attempt to open real files under
-    ~/.hermes/mcp-tokens/ or ~/.hermes/talos/ and raises immediately.
-  - The old size/hash comparison guards (_guard_real_logs,
-    _guard_flow_token_hash) are removed — they produced false positives
-    when the resident scheduler legitimately rewrote scheduler.jsonl or
-    flow.json during a test run.
+  - HERMES_HOME, TALOS_HOME, HERMES_KANBAN_DB, MCP_TOKENS_DIR all point
+    to a session-level temp directory (keyed by PID) so the resident
+    scheduler/executor can keep running without interfering.
+  - An audit hook (sys.addaudithook) intercepts ALL file access patterns
+    (builtins.open, pathlib, os.open, sqlite3.connect, os.rename,
+    os.remove, shutil.rmtree) against real ~/.hermes paths.
+  - Limitation: subprocesses are NOT protected by the audit hook.
+    Tests rely on environment variables pointing to tmp_path so
+    subprocess code also uses temp paths.
+
+Kanban DB isolation (评审一):
+  - HERMES_KANBAN_DB is set to a session-level temp path BEFORE any
+    talos module is imported, so scheduler/constants.py and
+    executor/constants.py resolve the temp path at import time.
+  - The schema is created via the kernel's public init_db()
+    (hermes_cli/kanban_db_connect.py:755), not hand-written DDL.
 """
 
 from __future__ import annotations
@@ -22,14 +29,12 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 # Fail-safe guard: if TALOS_TEST_DB is not set, skip all tests.
-# We do NOT check any production DB env var — the absence of a test DB
-# is itself the signal to skip. This prevents any test from silently
-# connecting to a production database.
 _TEST_DB = os.environ.get("TALOS_TEST_DB")
 if not _TEST_DB:
     pytest.skip(
@@ -39,17 +44,11 @@ if not _TEST_DB:
         allow_module_level=True,
     )
 
-# NOTE: TALOS_TEST_DB only serves as a "we are in test mode" switch — its
-# value is never used. The actual test database is created by make_test_db()
-# via mkdtemp() in tests/fixtures.py.
-
 # Ensure project root is importable
 TALOS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TALOS_ROOT))
 
 # Ensure hermes-agent is importable (hermes_cli, hermes_constants, …).
-# The path must be provided via HERMES_AGENT_DIR so the repo never
-# hard-codes a machine-specific path.
 _hermes_dir = os.environ.get("HERMES_AGENT_DIR")
 if not _hermes_dir:
     pytest.exit(
@@ -61,113 +60,147 @@ if not _hermes_dir:
     )
 sys.path.insert(0, str(Path(_hermes_dir).resolve()))  # type: ignore[arg-type]
 
-from tests.fixtures import make_test_db, insert_task, insert_run
+# ── Session-level temp dir + env vars (BEFORE any talos import) ──────────
+# Per 评审一.1: set HERMES_KANBAN_DB / HERMES_HOME / MCP_TOKENS_DIR to a
+# session-level temp directory BEFORE importing any talos module, so that
+# module-level constants (scheduler/constants.py:69, executor/constants.py:72)
+# resolve to the temp path at import time.
+_SESSION_TMP = Path(tempfile.mkdtemp(prefix=f"talos-pytest-{os.getpid()}-"))
+_SESSION_KANBAN_DB = _SESSION_TMP / "kanban.db"
+_SESSION_TALOS_HOME = _SESSION_TMP / "talos"
+_SESSION_TALOS_HOME.mkdir(parents=True, exist_ok=True)
 
-# Pre-import executor constants so that _isolate_paths can monkeypatch
-# the module globals without triggering a fresh import (which would
-# call _resolve_kanban_db and potentially sys.exit if the env is not
-# yet set up).  At this point HERMES_KANBAN_DB should be set via
-# talos.env or the test runner.
-try:
-    import talos.executor.constants as _exec_const  # noqa: F401
-except SystemExit:
-    pass  # HERMES_KANBAN_DB not set — executor tests will skip anyway
+os.environ["HERMES_HOME"] = str(_SESSION_TMP)
+os.environ["TALOS_HOME"] = str(_SESSION_TALOS_HOME)
+os.environ["HERMES_KANBAN_DB"] = str(_SESSION_KANBAN_DB)
+os.environ["MCP_TOKENS_DIR"] = str(_SESSION_TMP / "mcp-tokens")
+os.environ["TALOS_WORKER_PREFIX"] = "talos-test-"
+
+# ── Create kanban schema via kernel public API (评审一.2) ─────────────────
+# init_db() is at hermes_cli/kanban_db_connect.py:755.
+# It creates all tables (tasks, task_links, task_comments, task_events,
+# task_runs, task_attachments, kanban_notify_subs) via SCHEMA_SQL
+# (kanban_db.py:874) and runs migration passes.
+from hermes_cli.kanban_db_connect import init_db as _init_db  # noqa: E402
+
+_init_db(_SESSION_KANBAN_DB)
+
+# ── Now safe to import talos modules ─────────────────────────────────────
+from tests.fixtures import make_test_db, insert_task, insert_run  # noqa: E402
+
+import talos.executor.constants as _exec_const  # noqa: E402, F401
+import talos.scheduler.constants as _sched_const  # noqa: E402, F401
 
 
-# ── Global path isolation (autouse) ──────────────────────────────────────
-# Every test gets HERMES_HOME, TALOS_HOME, and credential paths pointed at
-# a tmp_path so tests never touch real ~/.hermes/talos/ or ~/.hermes/mcp-tokens/.
+# ── Audit-hook guard (installed once at configure time) ──────────────────
+#
+# Resolve the REAL forbidden directories BEFORE any test fixture patches
+# HOME / HERMES_HOME.  We use Path.home() which reads the real os.environ
+# at import time — at this point no monkeypatch has run yet.
 
-_REAL_HERMES = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
-_REAL_TALOS = _REAL_HERMES / "talos"
-_REAL_MCP_TOKENS = _REAL_HERMES / "mcp-tokens"
-_REAL_SCHEDULER_LOG = _REAL_TALOS / "scheduler.jsonl"
-_REAL_EXECUTOR_LOG = _REAL_TALOS / "executor.jsonl"
+_REAL_HOME = Path.home()
+_REAL_HERMES = _REAL_HOME / ".hermes"
+_REAL_MCP_TOKENS = (_REAL_HERMES / "mcp-tokens").resolve()
+_REAL_TALOS = (_REAL_HERMES / "talos").resolve()
+_REAL_KANBAN = (_REAL_HERMES / "kanban").resolve()
 
-# Paths that tests must NEVER open for read or write.
-_FORBIDDEN_PATHS = [
-    _REAL_MCP_TOKENS,
-    _REAL_TALOS,
-]
+_FORBIDDEN_PREFIXES = tuple(
+    str(p) + "/" for p in (_REAL_MCP_TOKENS, _REAL_TALOS, _REAL_KANBAN)
+)
 
+_GUARDED_EVENTS = frozenset({
+    "open",               # builtins.open, io.open, pathlib open
+    "os.open",            # low-level os.open
+    "sqlite3.connect",    # sqlite3.connect
+    "os.rename",          # os.rename(src, dst)
+    "os.remove",          # os.remove(path)
+    "shutil.rmtree",      # shutil.rmtree(path)
+})
+
+
+def _path_is_forbidden(path_str: str) -> bool:
+    """Check if a path falls under any forbidden directory."""
+    try:
+        resolved = str(Path(path_str).resolve())
+    except Exception:
+        resolved = path_str
+    for prefix in _FORBIDDEN_PREFIXES:
+        if resolved.startswith(prefix) or path_str.startswith(prefix):
+            return True
+    return False
+
+
+def _audit_hook(event, args):
+    """Audit hook that blocks file access to real ~/.hermes paths."""
+    if event not in _GUARDED_EVENTS:
+        return
+    paths_to_check = []
+    if event in ("os.rename",):
+        if len(args) >= 1:
+            paths_to_check.append(str(args[0]))
+        if len(args) >= 2:
+            paths_to_check.append(str(args[1]))
+    else:
+        if len(args) >= 1:
+            paths_to_check.append(str(args[0]))
+
+    for p in paths_to_check:
+        if _path_is_forbidden(p):
+            raise PermissionError(
+                f"Test audit-hook guard: blocked {event} on {p} — "
+                f"tests must not access real ~/.hermes paths. "
+                f"Use tmp_path or monkeypatched paths instead."
+            )
+
+
+# Install the audit hook ONCE at module import time.
+sys.addaudithook(_audit_hook)
+
+
+# ── Global path isolation (autouse) — second layer of defense (评审一.3) ──
 
 @pytest.fixture(autouse=True)
 def _isolate_paths(tmp_path, monkeypatch):
     """Redirect all log/decision/credential paths to tmp_path so tests
-    never touch real ~/.hermes/talos/ or ~/.hermes/mcp-tokens/."""
-    # Set env vars so any code that reads them at call-time gets tmp_path
+    never touch real ~/.hermes/talos/ or ~/.hermes/mcp-tokens/.
+
+    This is the second layer of defense:
+      - Layer 1: session-level env vars set before talos import (above)
+      - Layer 2: per-test monkeypatch of module-level constants (here)
+    """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TALOS_HOME", str(tmp_path / "talos"))
-
-    # Redirect MCP token directory to tmp_path so token-reading code
-    # finds an empty directory instead of the real one.
-    # Do NOT pre-create the directory — some tests (test_platform_creds)
-    # create tmp_path/"mcp-tokens" themselves and would get FileExistsError.
     monkeypatch.setenv("MCP_TOKENS_DIR", str(tmp_path / "mcp-tokens"))
 
-    # Ensure HERMES_KANBAN_DB is preserved — _isolate_paths must not
-    # remove it.  (It is set by the test runner / talos.env and needed
-    # by executor constants at import time.)
-    if not os.environ.get("HERMES_KANBAN_DB"):
-        # Fall back to the real kanban DB path for tests that need it.
-        real_db = _REAL_HERMES / "kanban" / "kanban.db"
-        if real_db.exists():
-            monkeypatch.setenv("HERMES_KANBAN_DB", str(real_db))
+    # Point HERMES_KANBAN_DB at the session-level temp DB so code that
+    # reads the env var at call-time (not import-time) also gets the
+    # temp path.
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(_SESSION_KANBAN_DB))
 
     fake_talos = tmp_path / "talos"
     fake_talos.mkdir(parents=True, exist_ok=True)
 
     # Monkeypatch scheduler constants (paths computed at import time).
-    # Use sys.modules to avoid triggering a fresh import chain.
-    import talos.scheduler.constants as sched_const
-    monkeypatch.setattr(sched_const, "TALOS_HOME", fake_talos)
-    monkeypatch.setattr(sched_const, "SCHEDULER_LOG", fake_talos / "scheduler.jsonl")
-    monkeypatch.setattr(sched_const, "DECISIONS_DIR", fake_talos / "scheduler" / "decisions")
+    monkeypatch.setattr(_sched_const, "TALOS_HOME", fake_talos)
+    monkeypatch.setattr(_sched_const, "SCHEDULER_LOG", fake_talos / "scheduler.jsonl")
+    monkeypatch.setattr(_sched_const, "DECISIONS_DIR", fake_talos / "scheduler" / "decisions")
+    # Also patch KANBAN_DB in case board.py imported it by value.
+    monkeypatch.setattr(_sched_const, "KANBAN_DB", _SESSION_KANBAN_DB)
 
     # Monkeypatch executor constants (paths computed at import time).
-    # Guard against the module not being importable in this context
-    # (e.g. HERMES_KANBAN_DB missing → SystemExit).
-    exec_mod = sys.modules.get("talos.executor.constants")
-    if exec_mod is not None:
-        monkeypatch.setattr(exec_mod, "TALOS_HOME", fake_talos)
-        monkeypatch.setattr(exec_mod, "EXECUTOR_LOG", fake_talos / "executor.jsonl")
-        monkeypatch.setattr(exec_mod, "TASKS_ROOT", fake_talos / "tasks")
-        monkeypatch.setattr(exec_mod, "ARCHIVE_ROOT", fake_talos / "archived")
+    monkeypatch.setattr(_exec_const, "TALOS_HOME", fake_talos)
+    monkeypatch.setattr(_exec_const, "EXECUTOR_LOG", fake_talos / "executor.jsonl")
+    monkeypatch.setattr(_exec_const, "TASKS_ROOT", fake_talos / "tasks")
+    monkeypatch.setattr(_exec_const, "ARCHIVE_ROOT", fake_talos / "archived")
+    monkeypatch.setattr(_exec_const, "KANBAN_DB", _SESSION_KANBAN_DB)
 
+    # Patch board.KANBAN_DB (imported from scheduler.constants at import time).
+    import talos.scheduler.board as _board
+    monkeypatch.setattr(_board, "KANBAN_DB", _SESSION_KANBAN_DB)
 
-@pytest.fixture(autouse=True)
-def _guard_real_paths(monkeypatch):
-    """Fail test if it opens any real file under ~/.hermes/mcp-tokens/
-    or ~/.hermes/talos/.
-
-    This replaces the old size/hash comparison guards (_guard_real_logs,
-    _guard_flow_token_hash) which produced false positives when the
-    resident scheduler/executor legitimately rewrote log/token files
-    during a test run.
-
-    Instead of comparing hashes, we intercept at the open() level: if
-    any code path tries to open a file under the forbidden directories,
-    a PermissionError is raised immediately.
-    """
-    import builtins
-    _real_open = builtins.open
-
-    forbidden_prefixes = tuple(str(p) + "/" for p in _FORBIDDEN_PATHS)
-
-    def _guarded_open(file, *args, **kwargs):
-        # Resolve to string for comparison
-        fstr = str(file)
-        # Check if the path is under a forbidden directory
-        for prefix in forbidden_prefixes:
-            if fstr.startswith(prefix):
-                raise PermissionError(
-                    f"Test attempted to open real file {fstr} — "
-                    f"tests must not access {prefix}. "
-                    f"Use tmp_path or monkeypatched paths instead."
-                )
-        return _real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", _guarded_open)
+    # Set test container prefix
+    monkeypatch.setenv("TALOS_WORKER_PREFIX", "talos-test-")
+    monkeypatch.setattr(_exec_const, "WORKER_PREFIX", "talos-test-")
 
 
 @pytest.fixture
@@ -197,7 +230,6 @@ def make_task(conn):
 def make_run(conn):
     """Insert a task_runs row and return its id."""
     def _make(**kwargs) -> int:
-        # Support metadata as dict (auto-serialized)
         meta = kwargs.pop("metadata", None)
         if isinstance(meta, dict):
             meta = json.dumps(meta)

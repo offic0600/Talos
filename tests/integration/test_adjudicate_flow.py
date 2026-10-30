@@ -27,7 +27,7 @@ TALOS_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(TALOS_ROOT))
 sys.path.insert(0, str(Path.home() / ".hermes" / "hermes-agent"))
 
-from talos.executor.constants import WORKER_IMAGE
+from talos.executor.constants import WORKER_IMAGE, WORKER_PREFIX, container_name
 
 TALOS_HOME = Path(os.environ.get("TALOS_HOME", str(Path.home() / ".hermes" / "talos")))
 PILOT_REPO = "https://gitlab.example.com/group/project.git"
@@ -81,7 +81,7 @@ def make_task(conn):
         subprocess.run(
             ["docker", "rm", "-f"] +
             subprocess.run(
-                ["docker", "ps", "-a", "--filter", f"name=hermes-worker-{tid}",
+                ["docker", "ps", "-a", "--filter", f"name={WORKER_PREFIX}{tid}",
                  "--format", "{{.Names}}"],
                 capture_output=True, text=True, timeout=15
             ).stdout.strip().splitlines(),
@@ -110,7 +110,7 @@ def _simulate_container(tid, run_id, result_json=None, work_files=None):
         import shutil
         shutil.rmtree(tdir, ignore_errors=True)
 
-    cname = f"hermes-worker-{tid}-{run_id}"
+    cname = container_name(tid, run_id)
     r = subprocess.run(
         ["docker", "run", "-d", "--name", cname, "--entrypoint", "sh",
          WORKER_IMAGE, "-c", "mkdir -p /task/out /work && sleep 600"],

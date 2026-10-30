@@ -1429,7 +1429,8 @@ class TestKernelRecycledRun:
         def fake_archive(tid, rid, bundle, verdict):
             archive_calls.append((tid, rid, verdict.status))
 
-        mock_containers = [{"name": "hermes-worker-t_kt5-404",
+        from talos.executor.constants import container_name
+        mock_containers = [{"name": container_name("t_kt5", 404),
                             "task_id": "t_kt5", "run_id": 404}]
 
         # Mock task_dir to use tmp_path (marker file isolation)

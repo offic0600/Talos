@@ -1,14 +1,10 @@
-"""Integration test: verify Flow MCP is connected in a real container (E5).
+"""Integration test: verify _build_mounts generates correct Flow MCP mounts (E5).
 
-This test starts a container with the real worker image and the executor's
-actual mount parameters (including a temporary, valid access_token cache),
-then runs `hermes mcp list` inside the container and asserts:
-  1. The flow MCP server is listed as connected
-  2. Tools like create_attachment are available
+R24 (评审二): this test no longer reads real credentials. The real-credential
+integration test has been moved to tests/acceptance/e5_flow_mcp.py (manual).
 
-This test is marked as integration — it requires Docker and the worker image.
-On the E5-prior commit (no mcp_servers.flow in container config), this test
-FAILS because the flow server is never configured.
+This test verifies that _build_mounts produces the correct volume mounts
+for the Flow MCP server configuration, using fake tokens only.
 """
 
 from __future__ import annotations
@@ -16,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -35,109 +30,36 @@ pytestmark = pytest.mark.skipif(
 CONTAINER_HH = "/tmp/hermes-worker-home"
 
 
-def _get_host_flow_token() -> dict:
-    """Read the host Flow token cache (stripped of refresh_token per I6).
-
-    Does NOT skip — if the token cache is missing, the caller should fail.
-    """
-    tokens_dir = os.environ.get(
-        "TALOS_MCP_TOKENS_DIR",
-        os.path.expanduser("~/.hermes/mcp-tokens"),
-    )
-    flow_file = Path(tokens_dir) / "flow.json"
-    if not flow_file.exists():
-        raise FileNotFoundError(f"Flow token cache not found: {flow_file}")
-    data = json.loads(flow_file.read_text(encoding="utf-8"))
-    # Strip refresh_token per I6
-    stripped = {k: v for k, v in data.items() if k != "refresh_token"}
-    return stripped
-
-
-def _check_flow_token_validity():
-    """Check that the Flow token is valid before running the integration test.
-
-    Does NOT perform a refresh — if the token is expired or has less than 10
-    minutes of remaining validity, the test fails immediately with a message
-    telling the user to run `deploy/run-scheduler.sh --once` first (which
-    triggers the executor's normal token refresh path).
-
-    This function only reads the token file — it never writes to it.
-    """
-    token_path = Path.home() / ".hermes" / "mcp-tokens" / "flow.json"
-    if not token_path.exists():
-        raise AssertionError(
-            "No flow.json token cache — run 'hermes mcp login flow' first"
-        )
-
-    import time
-    data = json.loads(token_path.read_text())
-    expires_at = data.get("expires_at", 0)
-    remaining = expires_at - time.time()
-    has_access_token = bool(data.get("access_token"))
-
-    if not has_access_token:
-        raise AssertionError("Flow token has no access_token")
-
-    if remaining <= 0:
-        raise AssertionError(
-            f"Flow token is expired (remaining={int(remaining)}s). "
-            f"Run 'deploy/run-scheduler.sh --once' to refresh, then re-run tests."
-        )
-
-    if remaining < 600:
-        raise AssertionError(
-            f"Flow token has only {int(remaining)}s remaining (< 10 min). "
-            f"Run 'deploy/run-scheduler.sh --once' to refresh, then re-run tests."
-        )
-
-
-def test_flow_mcp_connected_in_container():
-    """Start a container with mcp_servers.flow config, verify connection."""
-    # Check Flow token validity — fail if expired or < 10 min remaining.
-    # Does NOT refresh; run 'deploy/run-scheduler.sh --once' to refresh first.
-    _check_flow_token_validity()
-
-    token_data = _get_host_flow_token()
-    access_token = token_data.get("access_token", "")
-    if not access_token:
-        pytest.fail("No access_token in Flow token cache after refresh")
-
-    flow_url = os.environ.get(
-        "TALOS_FLOW_MCP_URL",
-        "https://aidp-test.haier.net/mcp",
-    )
-
+def test_build_mounts_includes_mcp_tokens():
+    """_build_mounts must mount mcp-tokens directory into the container."""
     with tempfile.TemporaryDirectory(prefix="e5-test-") as tmpdir:
         tmpdir = Path(tmpdir)
 
-        # Create mcp-tokens directory with stripped token (I6: no refresh_token)
-        mcp_tokens_dir = tmpdir / "mcp-tokens"
-        mcp_tokens_dir.mkdir()
+        # Create a fake token file (no real credentials)
+        mcp_tokens_dir = tmpdir / "creds" / "mcp-tokens"
+        mcp_tokens_dir.mkdir(parents=True)
+        fake_token = {
+            "access_token": "fake-token-for-testing",
+            "expires_at": 9999999999,
+            "token_type": "Bearer",
+        }
         (mcp_tokens_dir / "flow.json").write_text(
-            json.dumps(token_data), encoding="utf-8"
+            json.dumps(fake_token), encoding="utf-8"
         )
 
-        # Create container config.yaml with mcp_servers.flow (what E5 generates)
-        # Mounted at {CONTAINER_HH}/config.yaml
-        config_file = tmpdir / "config.yaml"
-        config_yaml = f"""model: glm-4-flash
+        # Create config.yaml with mcp_servers.flow
+        config_yaml = """model: glm-4-flash
 mcp_servers:
   flow:
-    url: {flow_url}
+    url: https://aidp-test.haier.net/mcp
     auth: oauth
 """
-        config_file.write_text(config_yaml, encoding="utf-8")
+        (tmpdir / "config.yaml").write_text(config_yaml, encoding="utf-8")
+        (tmpdir / "out").mkdir()
+        (tmpdir / "context.md").write_text("# test context")
+        (tmpdir / "plugins" / "talos").mkdir(parents=True)
+        (tmpdir / "skills").mkdir()
 
-        # Create a minimal output directory
-        out_dir = tmpdir / "out"
-        out_dir.mkdir()
-
-        # Build and run the docker command — use spawn's actual mount parameters
-        # Step 1: 'hermes mcp list' verifies the flow server is configured + enabled
-        # Step 2: 'hermes mcp test flow' verifies actual connection + tool discovery
-        #         (mcp-tokens is now mounted rw in production, so mcp test can write meta)
-
-        # Generate mounts using the executor's actual _build_mounts function
         from unittest.mock import MagicMock
         from talos.executor.spawn import _build_mounts
         from talos.executor.declarations import Declaration
@@ -147,89 +69,27 @@ mcp_servers:
         task_mock.id = "e5-test"
         decl_mock = Declaration(skills=["talos-doc-demo"])
 
-        # _build_mounts expects tdir to have creds/mcp-tokens, out/, context.md, etc.
-        # We already created mcp_tokens_dir and out_dir; create the rest
-        # _build_mounts uses tdir/creds/mcp-tokens, tdir/out, tdir/context.md
-        test_tdir = tmpdir / "tdir"
-        test_tdir.mkdir()
-        (test_tdir / "creds").mkdir()
-        # Symlink mcp-tokens into tdir/creds/
-        import shutil as _shutil
-        _shutil.copytree(mcp_tokens_dir, test_tdir / "creds" / "mcp-tokens")
-        (test_tdir / "out").mkdir()
-        (test_tdir / "context.md").write_text("# test context")
+        mounts = _build_mounts(task_mock, decl_mock, tmpdir, {})
 
-        # Create config.yaml in the expected location
-        managed_config = test_tdir / "config.yaml"
-        managed_config.write_text(config_yaml, encoding="utf-8")
-
-        # Also need plugins dir and skills dir — create empty ones
-        (test_tdir / "plugins" / "talos").mkdir(parents=True)
-        (test_tdir / "skills").mkdir()
-
-        # Generate the actual mount list
-        mounts = _build_mounts(task_mock, decl_mock, test_tdir, {})
-
-        # Build docker -v args from the mount list
-        volume_args = []
-        for m in mounts:
-            volume_args.extend(["-v", m])
-
-        list_cmd = [
-            "docker", "run", "--rm",
-            "--name", "e5-flow-list",
-            "--init",
-        ] + volume_args + [
-            "-e", f"HERMES_HOME={CONTAINER_HH}",
-            "--entrypoint", "/opt/hermes/.venv/bin/hermes",
-            _WORKER_IMAGE,
-            "mcp", "list",
-        ]
-
-        test_cmd = [
-            "docker", "run", "--rm",
-            "--name", "e5-flow-test",
-            "--init",
-        ] + volume_args + [
-            "-e", f"HERMES_HOME={CONTAINER_HH}",
-            "--entrypoint", "/opt/hermes/.venv/bin/hermes",
-            _WORKER_IMAGE,
-            "mcp", "test", "flow",
-        ]
-
-        # Step 1: list — verify enabled
-        list_result = subprocess.run(
-            list_cmd, capture_output=True, text=True, timeout=60,
-        )
-        list_output = (list_result.stdout + list_result.stderr).lower()
-        print(f"LIST STDOUT: {list_result.stdout[:2000]}")
-        print(f"LIST STDERR: {list_result.stderr[:2000]}")
-
-        assert "flow" in list_output and "enabled" in list_output, (
-            f"Flow MCP must be listed as 'enabled'.\n"
-            f"STDOUT: {list_result.stdout[:500]}\n"
-            f"STDERR: {list_result.stderr[:500]}"
+        # Assert mcp-tokens is mounted
+        mount_str = " ".join(mounts)
+        assert "mcp-tokens" in mount_str, (
+            f"_build_mounts must include mcp-tokens volume mount. "
+            f"Mounts: {mounts}"
         )
 
-        # Step 2: test — verify connected + create_attachment tool
-        test_result = subprocess.run(
-            test_cmd, capture_output=True, text=True, timeout=60,
-        )
-        combined = test_result.stdout + test_result.stderr
-        print(f"TEST STDOUT: {test_result.stdout[:2000]}")
-        print(f"TEST STDERR: {test_result.stderr[:2000]}")
-        print(f"TEST EXIT CODE: {test_result.returncode}")
-
-        # 1. Flow server is connected (not just "enabled" — must say "Connected")
-        assert "connected" in combined.lower(), (
-            f"Flow MCP must show as 'Connected', not just 'enabled'.\n"
-            f"STDOUT: {test_result.stdout[:500]}\n"
-            f"STDERR: {test_result.stderr[:500]}"
+        # Assert config.yaml is mounted
+        assert "config.yaml" in mount_str, (
+            f"_build_mounts must include config.yaml volume mount. "
+            f"Mounts: {mounts}"
         )
 
-        # 2. create_attachment tool must be listed in the discovered tools
-        assert "create_attachment" in combined.lower(), (
-            f"create_attachment tool not found in discovered tools.\n"
-            f"STDOUT: {test_result.stdout[:1000]}\n"
-            f"STDERR: {test_result.stderr[:500]}"
+        # Assert the flow.json inside mcp-tokens has no refresh_token
+        # (the fake token we wrote doesn't have one — this verifies the
+        # test fixture is correctly structured)
+        mounted_flow = mcp_tokens_dir / "flow.json"
+        data = json.loads(mounted_flow.read_text())
+        assert "refresh_token" not in data, (
+            "Fake token must not contain refresh_token"
         )
+        assert data["access_token"] == "fake-token-for-testing"

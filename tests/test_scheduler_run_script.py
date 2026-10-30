@@ -31,12 +31,7 @@ def test_run_scheduler_has_sha256_selfcheck():
         "deploy/run-scheduler.sh must include a sha256 self-check"
 
 
-def test_deployed_copy_matches_repo():
-    """The deployed copy at ~/.hermes/talos/run-scheduler.sh must match repo."""
-    if not DEPLOYED.exists():
-        pytest.skip("run-scheduler.sh not yet deployed to ~/.hermes/talos/")
-    repo_sha = hashlib.sha256(REPO_SCRIPT.read_bytes()).hexdigest()
-    deployed_sha = hashlib.sha256(DEPLOYED.read_bytes()).hexdigest()
-    assert repo_sha == deployed_sha, \
-        f"Deployed run-scheduler.sh ({deployed_sha[:8]}) " \
-        f"differs from repo ({repo_sha[:8]})"
+# test_deployed_copy_matches_repo removed (评审三.1):
+# The scheduler self-check item 6 (deploy/run-scheduler.sh sha256 comparison)
+# already covers this at runtime. The test read ~/.hermes/talos/run-scheduler.sh
+# which is blocked by the audit hook.
