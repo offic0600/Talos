@@ -364,3 +364,100 @@ def test_sufficient_remaining_no_log(tmp_path, monkeypatch):
 
     assert result is True
     assert len(logs) == 0, f"Expected no logs, got {logs}"
+
+
+# ── P1/P2 fix tests (评审第二步修复) ─────────────────────────────────────
+
+# P1.6a: fence acquisition failure → no write-back, restored=false
+
+def test_p1_fence_failure_no_restore(tmp_path, monkeypatch):
+    """If _acquire_fence fails during restore, no write-back, restored=false."""
+    from talos.flow import token as token_mod
+    import hashlib
+
+    path = tmp_path / "flow.json"
+    original = {"access_token": "orig", "expires_at": 9999999999}
+    _write_token(path, original)
+    original_bytes = path.read_bytes()
+
+    pre = dict(original)
+    pre["expires_at"] = time.time() - 1
+    _write_token(path, pre)
+    marker_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # Mock _acquire_fence to raise
+    async def fake_fail_fence(path, **kw):
+        raise RuntimeError("fence busy")
+    monkeypatch.setattr(token_mod, "_acquire_fence", fake_fail_fence)
+
+    logs = []
+    token_mod._attempt_marker_restore(path, original_bytes, marker_sha,
+                                      lambda k, **kw: logs.append((k, kw)))
+
+    # File should NOT be restored — still has pre-expired content
+    current = json.loads(path.read_text())
+    assert current["expires_at"] < time.time(), "File should not be restored"
+
+    restore_logs = [(k, kw) for k, kw in logs if k == "flow_token_marker_restored"]
+    assert len(restore_logs) == 1
+    assert restore_logs[0][1]["restored"] is False
+    assert "fence acquisition failed" in restore_logs[0][1]["reason"]
+
+
+# P1.6b: restored file permissions are 0600
+
+def test_p1_restored_file_permissions_0600(tmp_path, monkeypatch):
+    """Restored file must have 0600 permissions."""
+    from talos.flow import token as token_mod
+    import hashlib
+
+    path = tmp_path / "flow.json"
+    original = {"access_token": "orig", "expires_at": 9999999999}
+    _write_token(path, original)
+    original_bytes = path.read_bytes()
+
+    pre = dict(original)
+    pre["expires_at"] = time.time() - 1
+    _write_token(path, pre)
+    marker_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # Mock _acquire_fence to succeed
+    async def fake_acq(p, **kw):
+        return 999
+    monkeypatch.setattr(token_mod, "_acquire_fence", fake_acq)
+    monkeypatch.setattr(token_mod, "_release_fence", lambda fd: None)
+
+    logs = []
+    token_mod._attempt_marker_restore(path, original_bytes, marker_sha,
+                                      lambda k, **kw: logs.append((k, kw)))
+
+    mode = os.stat(path).st_mode & 0o777
+    assert mode == 0o600, f"Expected 0600, got {oct(mode)}"
+
+
+# P2.6c: not passing role → TypeError
+
+def test_p2_role_required():
+    """ensure_flow_token_fresh must require role as a mandatory keyword arg."""
+    from talos.flow.token import ensure_flow_token_fresh
+
+    with pytest.raises(TypeError, match="role"):
+        ensure_flow_token_fresh(600)
+
+
+# P2.6d: BaseExceptionGroup can be unwrapped
+
+def test_p2_baseexceptiongroup_unwrap():
+    """BaseExceptionGroup (not just ExceptionGroup) must be unwrapped."""
+    from talos.flow.token import _unwrap_exceptions
+
+    class FakeError(BaseException):
+        pass
+
+    inner = FakeError("base exception in group")
+    group = BaseExceptionGroup("refresh failed", [inner])
+
+    results = _unwrap_exceptions(group)
+    types = [r["type"] for r in results]
+    assert any("FakeError" in t for t in types), \
+        f"Expected FakeError in {types}"

@@ -44,7 +44,7 @@ def test_sufficient_remaining(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     from talos.flow.token import ensure_flow_token_fresh
-    assert ensure_flow_token_fresh(600) is True
+    assert ensure_flow_token_fresh(600, role="executor") is True
 
 
 def test_refresh_succeeds(tmp_path, monkeypatch):
@@ -74,7 +74,7 @@ def test_refresh_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr("talos.flow.token._trigger_flow_request", mock_invalidate_and_trigger)
 
     from talos.flow.token import ensure_flow_token_fresh
-    result = ensure_flow_token_fresh(600)
+    result = ensure_flow_token_fresh(600, role="executor")
 
     assert result is True
     assert _sha256(token_path) != old_sha
@@ -99,7 +99,7 @@ def test_other_process_refreshed_after_fence(tmp_path, monkeypatch):
     monkeypatch.setattr("talos.flow.token._release_fence", MagicMock())
 
     from talos.flow.token import ensure_flow_token_fresh
-    assert ensure_flow_token_fresh(600) is True
+    assert ensure_flow_token_fresh(600, role="executor") is True
 
 
 def test_refresh_fails(tmp_path, monkeypatch):
@@ -123,7 +123,7 @@ def test_refresh_fails(tmp_path, monkeypatch):
         logged.append((kind, kw))
 
     from talos.flow.token import ensure_flow_token_fresh
-    result = ensure_flow_token_fresh(600, log_fn=mock_log_fn)
+    result = ensure_flow_token_fresh(600, role="executor", log_fn=mock_log_fn)
 
     assert result is False
     assert any(e[0] == "flow_token_refresh_failed" for e in logged)
@@ -160,7 +160,7 @@ def test_refresh_writes_past_expiry_fails(tmp_path, monkeypatch):
         logged.append((kind, kw))
 
     from talos.flow.token import ensure_flow_token_fresh
-    result = ensure_flow_token_fresh(600, log_fn=mock_log_fn)
+    result = ensure_flow_token_fresh(600, role="executor", log_fn=mock_log_fn)
 
     assert result is False
     assert any(e[0] == "flow_token_refresh_failed" for e in logged)
@@ -194,7 +194,7 @@ def test_preserves_other_fields(tmp_path, monkeypatch):
     monkeypatch.setattr("talos.flow.token._trigger_flow_request", mock_trigger)
 
     from talos.flow.token import ensure_flow_token_fresh
-    assert ensure_flow_token_fresh(600) is True
+    assert ensure_flow_token_fresh(600, role="executor") is True
 
     # The intermediate write (pre-expire) preserved all original fields
     for key in original_data:

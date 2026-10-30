@@ -194,7 +194,7 @@ def _unwrap_exceptions(exc: BaseException) -> list[dict]:
         results.append(entry)
 
         # Recurse into ExceptionGroup subexceptions
-        if isinstance(e, ExceptionGroup):
+        if isinstance(e, BaseExceptionGroup):
             for sub in e.exceptions:
                 _walk(sub)
 
@@ -231,12 +231,17 @@ def _read_failure_state() -> dict:
 
 
 def _write_failure_state(state: dict) -> None:
-    """Write the consecutive failure state (atomic)."""
+    """Write the consecutive failure state (atomic via os.replace).
+
+    Known race: scheduler and executor may both write this file concurrently.
+    We don't handle that — worst case is one extra alert (both see alert_sent=False,
+    both send alert, both set alert_sent=True). Acceptable per 评审二.6.
+    """
     path = _state_file_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    tmp.rename(path)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp_path), str(path))
 
 
 def _record_success() -> None:
@@ -261,7 +266,7 @@ def _record_failure_and_check_alert(log_fn: Callable) -> bool:
 def ensure_flow_token_fresh(
     min_remaining_s: float,
     *,
-    role: str = "executor",
+    role: str,
     log_fn: Callable[..., None] | None = None,
 ) -> bool:
     """Ensure the Flow token has at least ``min_remaining_s`` seconds left.
@@ -380,7 +385,10 @@ def ensure_flow_token_fresh(
             invalidated = await _invalidate_cache()
             await _trigger_flow_request()
         asyncio.run(_invalidate_and_trigger())
-    except Exception as e:
+    except BaseException as e:
+        # Re-raise KeyboardInterrupt / SystemExit; everything else is trigger_error
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            raise
         trigger_error = e
         # SDK might have refreshed before the error
 
@@ -454,9 +462,15 @@ def _attempt_marker_restore(
 ) -> None:
     """Protection 1 (评审二.5): restore original content on failure.
 
+    Acquires the refresh fence before comparing sha256 and writing back,
+    so the compare-and-write is atomic with respect to other processes.
+
     Only restore if the file's current sha256 equals marker_sha (i.e. nobody
     else has written since our pre-expire). If someone else changed it, leave
     it alone.
+
+    Write-back uses os.open(O_EXCL, 0o600) + os.replace for atomicity and
+    correct permissions.
     """
     if marker_sha is None:
         log_fn("flow_token_marker_restored",
@@ -464,29 +478,56 @@ def _attempt_marker_restore(
                reason="marker_sha is None (pre-expire write did not complete)")
         return
 
+    # Acquire fence for the compare-and-write (P1 fix)
     try:
-        current_sha = _sha256(path)
-    except OSError:
-        log_fn("flow_token_marker_restored",
-               restored=False,
-               reason="cannot read file to compute current sha256")
-        return
-
-    if current_sha != marker_sha:
-        log_fn("flow_token_marker_restored",
-               restored=False,
-               reason="file was modified by another process after our pre-expire write")
-        return
-
-    # File is still our marker — restore original content atomically
-    try:
-        tmp = path.with_suffix(".restore.tmp")
-        tmp.write_bytes(original_bytes)
-        tmp.rename(path)
-        log_fn("flow_token_marker_restored",
-               restored=True,
-               reason="restored original content before pre-expire")
+        fd = asyncio.run(_acquire_fence(path))
     except Exception as e:
         log_fn("flow_token_marker_restored",
                restored=False,
-               reason=f"restore write failed: {e}")
+               reason=f"fence acquisition failed: {e}")
+        return
+
+    try:
+        try:
+            current_sha = _sha256(path)
+        except OSError:
+            log_fn("flow_token_marker_restored",
+                   restored=False,
+                   reason="cannot read file to compute current sha256")
+            return
+
+        if current_sha != marker_sha:
+            log_fn("flow_token_marker_restored",
+                   restored=False,
+                   reason="file was modified by another process after our pre-expire write")
+            return
+
+        # File is still our marker — restore original content atomically
+        # Use os.open with O_EXCL + 0o600 for correct permissions (P1 fix)
+        tmp_path = path.parent / f".{path.name}.restore.{os.getpid()}.tmp"
+        try:
+            tmp_fd = os.open(
+                str(tmp_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            try:
+                os.write(tmp_fd, original_bytes)
+                os.fsync(tmp_fd)
+            finally:
+                os.close(tmp_fd)
+            os.replace(str(tmp_path), str(path))
+            log_fn("flow_token_marker_restored",
+                   restored=True,
+                   reason="restored original content before pre-expire")
+        except Exception as e:
+            log_fn("flow_token_marker_restored",
+                   restored=False,
+                   reason=f"restore write failed: {e}")
+            # Clean up temp file on failure
+            try:
+                os.unlink(str(tmp_path))
+            except OSError:
+                pass
+    finally:
+        _release_fence(fd)
