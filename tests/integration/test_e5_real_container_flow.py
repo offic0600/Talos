@@ -51,7 +51,7 @@ def test_build_mounts_includes_mcp_tokens():
         config_yaml = """model: glm-4-flash
 mcp_servers:
   flow:
-    url: https://aidp-test.haier.net/mcp
+    url: https://aidp.haier.net/mcp
     auth: oauth
 """
         (tmpdir / "config.yaml").write_text(config_yaml, encoding="utf-8")

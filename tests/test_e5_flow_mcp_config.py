@@ -44,7 +44,7 @@ def test_config_includes_flow_mcp_for_platform_credentials(tmp_path, env_vars):
     assert "mcp_servers:" in content, f"mcp_servers section missing from config:\n{content}"
     assert "flow:" in content, f"flow server missing from mcp_servers:\n{content}"
     assert "auth: oauth" in content, f"auth: oauth missing:\n{content}"
-    assert "aidp-test.haier.net/mcp" in content, f"Flow URL missing:\n{content}"
+    assert "aidp.haier.net/mcp" in content, f"Flow URL missing:\n{content}"
 
 
 def test_config_omits_flow_mcp_without_platform_credentials(tmp_path, env_vars):

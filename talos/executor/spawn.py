@@ -298,9 +298,9 @@ def _generate_container_config(tdir: Path, task: Any, decl: Any = None) -> Path:
 
     # E5: Inject mcp_servers.flow if the task declares credentials: platform.
     # The Flow MCP server URL comes from TALOS_FLOW_MCP_URL env var
-    # (default: https://aidp-test.haier.net/mcp). auth: oauth tells hermes to
+    # (default: https://aidp.haier.net/mcp). auth: oauth tells hermes to
     # read the OAuth token from the mounted mcp-tokens directory.
-    flow_url = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp-test.haier.net/mcp")
+    flow_url = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp.haier.net/mcp")
     has_platform_cred = False
     if decl is not None:
         for cred in getattr(decl, "credentials", []):

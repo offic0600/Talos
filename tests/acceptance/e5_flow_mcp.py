@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 WORKER_IMAGE = os.environ.get("TALOS_WORKER_IMAGE", "")
-FLOW_URL = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp-test.haier.net/mcp")
+FLOW_URL = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp.haier.net/mcp")
 CONTAINER_HH = "/tmp/hermes-worker-home"
 
 

@@ -18,8 +18,8 @@ class TestFlowClientInit:
 
     def test_construct_with_server_url(self):
         """FlowClient can be constructed with a server URL."""
-        client = FlowClient(server_url="https://aidp-test.haier.net/mcp")
-        assert client.server_url == "https://aidp-test.haier.net/mcp"
+        client = FlowClient(server_url="https://aidp.haier.net/mcp")
+        assert client.server_url == "https://aidp.haier.net/mcp"
 
     def test_default_server_url_from_env(self):
         """FlowClient reads TALOS_FLOW_URL from env if no URL given."""

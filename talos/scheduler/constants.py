@@ -29,7 +29,7 @@ PROMPT_PATH = Path(__file__).parent / "prompts" / "orchestrator.md"
 # ── Flow MCP ─────────────────────────────────────────────────────────────
 
 FLOW_MCP_URL = os.environ.get(
-    "TALOS_FLOW_MCP_URL", "https://aidp-test.haier.net/mcp"
+    "TALOS_FLOW_MCP_URL", "https://aidp.haier.net/mcp"
 )
 
 FLOW_TEAM = os.environ.get("TALOS_FLOW_TEAM", "")

@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 # ── Default server URL ───────────────────────────────────────────────────
 
-_DEFAULT_FLOW_URL = "https://aidp-test.haier.net/mcp"
+_DEFAULT_FLOW_URL = "https://aidp.haier.net/mcp"
 
 
 class FlowClient:

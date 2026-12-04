@@ -61,7 +61,7 @@ RESULTS_JSONL = RESULTS_DIR / "s_results.jsonl"
 ACC_TABLE_MD = RESULTS_DIR / "S_TABLE.md"
 
 FLOW_TEAM = os.environ.get("TALOS_FLOW_TEAM", "XN3RJ")
-FLOW_MCP_URL = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp-test.haier.net/mcp")
+FLOW_MCP_URL = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp.haier.net/mcp")
 FLOW_PROJECT_ID = os.environ.get("TALOS_PILOT_PROJECT_ID", "")
 
 # Polling config
@@ -619,7 +619,7 @@ def s10_flow_unreachable() -> tuple[str, str]:
         # Step 2: Backup plist, change MCP URL, kickstart
         shutil.copy2(plist_path, backup_path)
         plist_text = plist_path.read_text()
-        original_url = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp-test.haier.net/mcp")
+        original_url = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp.haier.net/mcp")
         bad_url = "https://127.0.0.1:9/mcp"
         # Replace in plist EnvironmentVariables
         import re
