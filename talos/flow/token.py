@@ -33,7 +33,7 @@ async def _acquire_fence(path: Path, **kw: Any) -> int:
     )
     if agent_path not in sys.path:
         sys.path.insert(0, agent_path)
-    from tools.mcp_oauth import acquire_refresh_fence
+    from tools.mcp.oauth import acquire_refresh_fence
     return await acquire_refresh_fence(path, **kw)
 
 
@@ -46,7 +46,7 @@ def _release_fence(fd: int) -> None:
     )
     if agent_path not in sys.path:
         sys.path.insert(0, agent_path)
-    from tools.mcp_oauth import release_refresh_fence
+    from tools.mcp.oauth import release_refresh_fence
     release_refresh_fence(fd)
 
 
@@ -59,7 +59,7 @@ async def _invalidate_cache(server_name: str = "flow") -> bool:
     )
     if agent_path not in sys.path:
         sys.path.insert(0, agent_path)
-    from tools.mcp_oauth_manager import get_manager
+    from tools.mcp.oauth_manager import get_manager
     manager = get_manager()
     hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
     return await manager.invalidate_if_disk_changed(

@@ -45,7 +45,7 @@ class FlowClient:
             os.path.expanduser("~/.hermes/hermes-agent")
         ))
         import httpx2 as httpx
-        from tools.mcp_oauth_manager import get_manager
+        from tools.mcp.oauth_manager import get_manager
         from mcp.client.streamable_http import streamable_http_client
         from mcp.client.session import ClientSession
 
