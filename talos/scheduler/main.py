@@ -5,7 +5,8 @@ Self-check items:
   2. Roster non-empty (hard fail)
   3. Model config available (hard fail)
   4. Flow reachable (warn)
-  5. Team key exists (hard fail, list_teams finds exactly one)
+  5. Team key exists (warn — a hard fail + launchd KeepAlive restart-loops and
+     hammers the Flow API; runtime Flow degradation already covers this case)
   6. Deploy script sha256 matches repo (warn)
 """
 from __future__ import annotations
@@ -110,11 +111,13 @@ def self_check() -> bool:
             if len(matching) == 1:
                 print(f"[talos-scheduler] self-check (5/5) team key: OK ({FLOW_TEAM})")
             elif len(matching) == 0:
-                print(f"[talos-scheduler] self-check (5/5) team key: FAIL — team {FLOW_TEAM} not found")
-                ok = False
+                # WARN, not FAIL: exiting here + KeepAlive restart-loops (2026-12-04:
+                # 75+ restarts in 19 min, ~20 production API calls/min). A wrong team
+                # is already handled at runtime by the Flow degradation path
+                # (skip + failure counter + single alert), so the loop keeps running.
+                print(f"[talos-scheduler] self-check (5/5) team key: WARN — team {FLOW_TEAM} not found")
             else:
-                print(f"[talos-scheduler] self-check (5/5) team key: FAIL — multiple matches for {FLOW_TEAM}")
-                ok = False
+                print(f"[talos-scheduler] self-check (5/5) team key: WARN — multiple matches for {FLOW_TEAM}")
         except Exception as e:
             print(f"[talos-scheduler] self-check (5/5) team key: WARN — cannot verify (Flow unreachable): {e}")
 
