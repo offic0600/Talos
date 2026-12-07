@@ -44,17 +44,26 @@ def _ok(payload):
 
 
 class CallRecorder:
-    """记录工具调用；按预设返回结果。"""
+    """记录工具调用；按预设返回结果。
 
-    def __init__(self, issue_labels):
+    get_issue 返回真实生产形态（labels 为字符串名列表，2026-12-07
+    实测 X9EZE-31377）；另设 dict_labels 开关模拟 list_issues 形态。
+    """
+
+    def __init__(self, issue_labels, dict_labels=False):
         self.calls = []
         self.issue_labels = list(issue_labels)
+        self.dict_labels = dict_labels
 
     async def __call__(self, tool_name, args):
         self.calls.append((tool_name, args))
         if tool_name == "get_issue":
+            if self.dict_labels:
+                labels_payload = [{"name": n} for n in self.issue_labels]
+            else:
+                labels_payload = list(self.issue_labels)
             return _ok(json.dumps({"id": "issue_1", "identifier": "X-1",
-                                   "labels": [{"name": n} for n in self.issue_labels]}))
+                                   "labels": labels_payload}))
         if tool_name == "save_issue":
             if "labels" in args:
                 self.issue_labels = list(args["labels"])

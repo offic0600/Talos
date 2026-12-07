@@ -133,10 +133,18 @@ class SchedulerFlowClient(FlowClient):
         2026-12-07 生产缺陷修复：save_issue(labels=...) 是整体替换语义，
         回写必须先读当前标签再做合并/剔除，否则会抹掉用户打的
         事项类型标签（策略闸门依赖）和其他业务标签。
+
+        兼容两种返回形态（实测生产）：get_issue 返回标签名字符串列表，
+        list_issues 返回 [{"id","name"}] 对象列表。
         """
         data = await self.get_issue_full(identifier)
-        return [lb.get("name", "") for lb in data.get("labels", [])
-                if isinstance(lb, dict) and lb.get("name")]
+        names: list[str] = []
+        for lb in data.get("labels", []):
+            if isinstance(lb, str):
+                names.append(lb)
+            elif isinstance(lb, dict) and lb.get("name"):
+                names.append(lb["name"])
+        return names
 
     async def add_issue_label(self, identifier: str, label: str) -> dict:
         """合并语义加标签：当前标签 ∪ {label}，已存在则不重复写。"""
