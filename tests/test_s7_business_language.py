@@ -86,6 +86,12 @@ class TestS7FallbackFlowComments:
                 flow_labels.append((identifier, labels))
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                flow_labels.append((identifier, [label]))
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -187,6 +193,12 @@ class TestS7FallbackFlowComments:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -251,6 +263,12 @@ class TestS7FallbackFlowComments:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -312,6 +330,12 @@ class TestS7FallbackFlowComments:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -371,6 +395,12 @@ class TestS7FallbackFlowComments:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -428,6 +458,12 @@ class TestS7FallbackFlowComments:
                 if writeback_should_fail[0]:
                     raise RuntimeError("Flow temporarily unavailable")
             def create_issue_label_sync(self, name):
+                pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
                 pass
             async def close(self):
                 pass
@@ -509,6 +545,12 @@ class TestS7FallbackFlowComments:
             def save_issue_labels_sync(self, identifier, labels):
                 pass
             def create_issue_label_sync(self, name):
+                pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
                 pass
             async def close(self):
                 pass
@@ -616,6 +658,12 @@ class TestS7FallbackFlowComments:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -682,6 +730,12 @@ class TestS7FallbackFlowComments:
             def save_issue_labels_sync(self, identifier, labels):
                 pass
             def create_issue_label_sync(self, name):
+                pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
                 pass
             async def close(self):
                 pass
@@ -772,6 +826,12 @@ class TestS7FallbackFlowComments:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -857,6 +917,12 @@ class TestS7FallbackFlowComments:
                 if fail_once[0]:
                     raise RuntimeError("Flow temporarily unavailable")
             def create_issue_label_sync(self, name):
+                pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
                 pass
             async def close(self):
                 pass

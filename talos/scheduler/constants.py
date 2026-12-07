@@ -34,8 +34,11 @@ FLOW_MCP_URL = os.environ.get(
 
 FLOW_TEAM = os.environ.get("TALOS_FLOW_TEAM", "")
 
-#: Whether to write state changes to Flow (§5, §8 — default false).
-FLOW_STATE_WRITE = os.environ.get("TALOS_FLOW_STATE_WRITE", "false").lower() in (
+#: Whether to write state changes to Flow (§5).
+#: 2026-12-07 默认改为 true：历史 §8 状态写入问题已不存在（实测
+#: save_issue 直接接受 identifier），且用户要求事项状态随生命周期流转
+#: （规划→进行中，交付→待验收）。设 TALOS_FLOW_STATE_WRITE=false 可关闭。
+FLOW_STATE_WRITE = os.environ.get("TALOS_FLOW_STATE_WRITE", "true").lower() in (
     "true", "1", "yes",
 )
 

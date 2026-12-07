@@ -169,14 +169,15 @@ def writeback_needs_human(
 
     try:
         client.save_comment_sync(platform_id, body)
-        # Try to add label
+        # 合并语义加"需人工介入"标签（2026-12-07 修复：整体覆盖会抹掉
+        # 事项类型标签等用户标签；先读当前标签再合并写回）
         try:
-            client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+            client.add_issue_label_sync(platform_id, HUMAN_LABEL)
         except RuntimeError:
             # Label might not exist — try creating it first
             try:
                 client.create_issue_label_sync(HUMAN_LABEL)
-                client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                client.add_issue_label_sync(platform_id, HUMAN_LABEL)
             except RuntimeError as le:
                 log_event("warn", msg=f"label creation failed: {le}")
         _record_writeback(task_id, "needs_human", wb_key)
@@ -213,13 +214,13 @@ def writeback_blocked(
 
     try:
         client.save_comment_sync(platform_id, body)
-        # Try to add label
+        # 合并语义加"需人工介入"标签（同 needs_human，保留原有标签）
         try:
-            client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+            client.add_issue_label_sync(platform_id, HUMAN_LABEL)
         except RuntimeError:
             try:
                 client.create_issue_label_sync(HUMAN_LABEL)
-                client.save_issue_labels_sync(platform_id, [HUMAN_LABEL])
+                client.add_issue_label_sync(platform_id, HUMAN_LABEL)
             except RuntimeError as le:
                 log_event("warn", msg=f"label creation failed: {le}")
         _record_writeback(task_id, "blocked", key)
@@ -281,9 +282,10 @@ def writeback_delivered(
 
     try:
         client.save_comment_sync(platform_id, body)
-        # Try to remove human label
+        # 剔除语义移除"需人工介入"标签（2026-12-07 修复：原来写空列表
+        # 会清掉全部标签；现在仅移除该标签，保留类型标签等用户标签）
         try:
-            client.save_issue_labels_sync(platform_id, [])
+            client.remove_issue_label_sync(platform_id, HUMAN_LABEL)
         except RuntimeError:
             pass  # Best effort
         _record_writeback(task_id, "delivered", platform_id)
@@ -297,11 +299,16 @@ def writeback_delivered(
 
 
 def _try_state_write(client: SchedulerFlowClient, platform_id: str, state: str) -> None:
-    """Attempt to write state to Flow (gated by TALOS_FLOW_STATE_WRITE)."""
+    """Attempt to write state to Flow (gated by TALOS_FLOW_STATE_WRITE).
+
+    2026-12-07：改用 set_issue_state_sync（save_issue 直接接受 identifier，
+    实测 X9EZE-31377 验证通过）；历史 §8 状态写入问题已不存在。
+    状态写入失败只记警告，不影响回写成功。
+    """
     try:
-        client._call_tool_sync("save_issue", {"id": platform_id, "state": state})
+        client.set_issue_state_sync(platform_id, state)
     except RuntimeError:
-        log_event("warn", msg=f"Flow state write failed for {platform_id} (known bug §8)")
+        log_event("warn", msg=f"Flow state write failed for {platform_id}")
 
 
 def _record_writeback(task_id: str, kind: str, key: str) -> None:

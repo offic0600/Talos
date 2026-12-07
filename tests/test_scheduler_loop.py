@@ -90,6 +90,19 @@ class FakeFlowClient:
     def create_issue_label_sync(self, name):
         self.created_labels.append(name)
 
+    def add_issue_label_sync(self, identifier, label):
+        cur = self.labels.get(identifier, [])
+        if label not in cur:
+            self.labels[identifier] = cur + [label]
+
+    def remove_issue_label_sync(self, identifier, label):
+        self.labels[identifier] = [x for x in self.labels.get(identifier, []) if x != label]
+
+    def set_issue_state_sync(self, identifier, state):
+        if not hasattr(self, "states"):
+            self.states = {}
+        self.states[identifier] = state
+
     def _call_tool_sync(self, tool_name, arguments):
         pass  # no-op for state write
 

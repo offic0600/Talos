@@ -127,6 +127,46 @@ class SchedulerFlowClient(FlowClient):
             raise RuntimeError(f"Flow create_issue_label returned None for name={name}")
         return self._parse_result(result)
 
+    async def get_issue_labels(self, identifier: str) -> list[str]:
+        """读取事项当前标签名列表（合并/剔除写回的前置读取）。
+
+        2026-12-07 生产缺陷修复：save_issue(labels=...) 是整体替换语义，
+        回写必须先读当前标签再做合并/剔除，否则会抹掉用户打的
+        事项类型标签（策略闸门依赖）和其他业务标签。
+        """
+        data = await self.get_issue_full(identifier)
+        return [lb.get("name", "") for lb in data.get("labels", [])
+                if isinstance(lb, dict) and lb.get("name")]
+
+    async def add_issue_label(self, identifier: str, label: str) -> dict:
+        """合并语义加标签：当前标签 ∪ {label}，已存在则不重复写。"""
+        names = await self.get_issue_labels(identifier)
+        if label in names:
+            return {"id": await self._resolve_internal_id(identifier), "labels": names}
+        return await self.save_issue_labels(identifier, names + [label])
+
+    async def remove_issue_label(self, identifier: str, label: str) -> dict:
+        """剔除语义删标签：仅移除 label，保留其他标签。"""
+        names = await self.get_issue_labels(identifier)
+        if label not in names:
+            return {"id": await self._resolve_internal_id(identifier), "labels": names}
+        return await self.save_issue_labels(identifier, [n for n in names if n != label])
+
+    async def set_issue_state(self, identifier: str, state: str) -> dict:
+        """推进事项状态（规划→进行中 / 交付→待验收）。
+
+        实测（2026-12-07 生产 X9EZE-31377）：save_issue 直接接受
+        identifier 修改 state，无需解析内部 id。旧的 §8 状态写入
+        问题已不存在。
+        """
+        result = await self._call_tool("save_issue", {
+            "id": identifier,
+            "state": state,
+        })
+        if result is None:
+            raise RuntimeError(f"Flow set_issue_state returned None for {identifier}")
+        return self._parse_result(result)
+
     async def list_issues_by_state(self, team: str, state_filter: Optional[dict] = None) -> list[dict]:
         """List issues for a team, optionally filtered by state (§3.1).
 
@@ -205,6 +245,15 @@ def _save_issue_labels_sync(self, identifier: str, labels: list[str]) -> dict:
 def _create_issue_label_sync(self, name: str) -> dict:
     return run_async(self.create_issue_label(name))
 
+def _add_issue_label_sync(self, identifier: str, label: str) -> dict:
+    return run_async(self.add_issue_label(identifier, label))
+
+def _remove_issue_label_sync(self, identifier: str, label: str) -> dict:
+    return run_async(self.remove_issue_label(identifier, label))
+
+def _set_issue_state_sync(self, identifier: str, state: str) -> dict:
+    return run_async(self.set_issue_state(identifier, state))
+
 def _call_tool_sync(self, tool_name: str, arguments: dict) -> Any:
     return run_async(self._call_tool(tool_name, arguments))
 
@@ -212,4 +261,7 @@ def _call_tool_sync(self, tool_name: str, arguments: dict) -> Any:
 SchedulerFlowClient.save_comment_sync = _save_comment_sync
 SchedulerFlowClient.save_issue_labels_sync = _save_issue_labels_sync
 SchedulerFlowClient.create_issue_label_sync = _create_issue_label_sync
+SchedulerFlowClient.add_issue_label_sync = _add_issue_label_sync
+SchedulerFlowClient.remove_issue_label_sync = _remove_issue_label_sync
+SchedulerFlowClient.set_issue_state_sync = _set_issue_state_sync
 SchedulerFlowClient._call_tool_sync = _call_tool_sync

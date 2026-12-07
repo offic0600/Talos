@@ -108,6 +108,12 @@ class TestR14BlockedEventId:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -170,6 +176,12 @@ class TestR14BlockedEventId:
                 pass
             def create_issue_label_sync(self, name):
                 pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
+                pass
             async def close(self):
                 pass
 
@@ -212,6 +224,12 @@ class TestR14BlockedEventId:
             def save_issue_labels_sync(self, identifier, labels):
                 pass
             def create_issue_label_sync(self, name):
+                pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
                 pass
             async def close(self):
                 pass
@@ -264,6 +282,12 @@ class TestR14BlockedEventId:
                 if fail_once[0]:
                     raise RuntimeError("Flow temporarily unavailable")
             def create_issue_label_sync(self, name):
+                pass
+            def add_issue_label_sync(self, identifier, label):
+                pass
+            def remove_issue_label_sync(self, identifier, label):
+                pass
+            def set_issue_state_sync(self, identifier, state):
                 pass
             async def close(self):
                 pass
