@@ -1,0 +1,57 @@
+# Talos 事项类型路由策略 v1
+# ──────────────────────────────────────────────────────────────────────────
+# 声明式策略，由 talos/policy/loader.py 严格解释（确定性路由，不依赖 LLM 解读）。
+# 修改本文件即修改路由行为，无需改代码；但必须通过 PolicyLoader 校验
+# （tests/test_policy_loader.py 全绿）才能被调度器加载。
+#
+# 数据来源（2026-12-07 生产 workspace 实查）：
+#   - Flow 的 issue 没有 type 字段，类型由标签表达
+#   - "事项类型"= 标签组 label_group_1791618042413721813，共 5 个标签
+#   - 标签 id 稳定、name 可改 → 一律按 id 路由，name 仅作校验对齐
+#
+# 安全原则：deny-by-default。未命中白名单的 issue 一律 no_route（跳过并记录），
+# 不存在"没写就是允许"。
+
+version: 1
+
+# 事项类型标签组（Flow workspace 级）
+type_group_id: label_group_1791618042413721813
+
+# 处理白名单：仅四类（用户 2026-12-07 决策）
+issue_types:
+  it_requirement:
+    label_id: label_1791618236863941655
+    label_name: IT需求
+  dev_task:
+    label_id: label_1791618241886262784
+    label_name: 开发任务
+  test_task:
+    label_id: label_1791618246907113273
+    label_name: 测试任务
+  defect:
+    label_id: label_1791618251929638791
+    label_name: 缺陷
+
+# 显式排除：同组但不在白名单的标签必须在此声明（带 reason），
+# 不允许静默漏掉。将来 Flow 类型组新增标签时，audit_flow_labels 会告警。
+explicit_exclusions:
+  - label_id: label_1792734581248685686
+    label_name: Feature request
+    reason: v1 白名单仅四类，Feature request 暂不处理
+
+# 默认路由（v1 硬性约束，Loader 强制校验）
+default_route: no_route
+
+# 路由表。v1 四类全部走现有默认流水线；v2 再按类型区分
+# pipeline / 工具白名单 / 资源上限 / 权限。
+routes:
+  it_requirement:
+    pipeline: default
+  dev_task:
+    pipeline: default
+  test_task:
+    pipeline: default
+  defect:
+    pipeline: default
+  no_route:
+    action: skip_and_log
