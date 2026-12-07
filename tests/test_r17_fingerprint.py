@@ -46,6 +46,8 @@ def _make_requirement(identifier="XN3RJ-FP1", title="指纹测试需求",
         "title": title,
         "description": f"实现 {title}",
         "state": {"name": "待开始"},
+        # 策略闸门 v1：测试事项默认带"缺陷"类型标签（白名单内，正常处理）
+        "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
         "url": f"https://aidp-test.haier.net/issue/{identifier}",
         "attachments": [
             {"id": f"link_{identifier}", "title": "仓库", "url": repo_url,

@@ -89,9 +89,26 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
 
     roster = get_roster()
 
+    # 策略闸门（routing.yaml v1，2026-12-07 用户决策）：
+    # 只处理事项类型标签为 IT需求/开发任务/测试任务/缺陷 的事项。
+    # 策略加载失败 → deny-by-default，本轮全部跳过，不崩溃。
+    try:
+        from talos.policy import load_policy
+        policy = load_policy()
+    except Exception as e:
+        log_event("policy_unavailable", msg=f"routing policy load failed: {e}")
+        policy = None
+
     for req in reqs:
         identifier = req.get("identifier", "")
         if not identifier:
+            continue
+        decision = policy.classify(req.get("labels")) if policy is not None else None
+        if decision is None:
+            log_event("policy_unavailable", platform_id=identifier)
+            continue
+        if decision.route == "no_route":
+            log_event("policy_skip", platform_id=identifier, reason=decision.reason)
             continue
         # I17: skip if board already has tasks or placeholder
         if board_has_tasks(f"{identifier}#"):

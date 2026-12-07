@@ -24,9 +24,11 @@ class TestSingleReqErrorIsolation:
         # Two requirements: first one's writeback throws, second one succeeds
         req1 = {"identifier": "XN3RJ-AAA", "title": "Req A", "description": "test",
                 "updatedAt": "2026-01-01T00:00:00Z", "url": "https://x",
+                "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                 "priority": 0, "attachments": []}
         req2 = {"identifier": "XN3RJ-BBB", "title": "Req B", "description": "test",
                 "updatedAt": "2026-01-01T00:00:00Z", "url": "https://x",
+                "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                 "priority": 0, "attachments": []}
 
         # Track which requirements were planned

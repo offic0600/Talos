@@ -46,6 +46,7 @@ class TestR1ModelUnavailable:
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-99999", "title": "Test", "description": "test",
                          "updatedAt": "2026-01-01T00:00:00Z", "url": "https://x",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "priority": 0, "attachments": []}]
             def save_comment_sync(self, *a, **kw): write_calls.append("save_comment")
             def save_issue_labels_sync(self, *a, **kw): write_calls.append("save_issue_labels")
@@ -169,6 +170,7 @@ class TestR1ModelUnavailable:
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-99998", "title": "Test", "description": "test",
                          "updatedAt": "2026-01-01T00:00:00Z", "url": "https://x",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "priority": 0, "attachments": []}]
             def save_comment_sync(self, *a, **kw): write_calls.append("save_comment")
             def save_issue_labels_sync(self, *a, **kw): write_calls.append("save_issue_labels")

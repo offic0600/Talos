@@ -54,6 +54,7 @@ class TestPlatformUrlFromFlow:
             _issue_cache = {}
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-75754", "title": "test",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "description": "test", "id": "issue_75754"}]
             async def get_issue_full(self, identifier):
                 return {"identifier": "XN3RJ-75754", "id": "issue_75754",

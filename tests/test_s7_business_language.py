@@ -71,6 +71,7 @@ class TestS7FallbackFlowComments:
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-TEST", "title": "test",
                          "description": "test", "id": "issue_test",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "url": "https://aidp-test.haier.net/haier/issue/XN3RJ-TEST"}]
             async def get_issue_full(self, identifier):
                 return {"identifier": identifier, "id": "issue_test",
@@ -235,6 +236,7 @@ class TestS7FallbackFlowComments:
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-TEST", "title": "test",
                          "description": "test", "id": "issue_test",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "url": "https://aidp-test.haier.net/haier/issue/XN3RJ-TEST"}]
             async def get_issue_full(self, identifier):
                 return {"identifier": identifier, "id": "issue_test",
@@ -299,6 +301,7 @@ class TestS7FallbackFlowComments:
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-TEST", "title": "test",
                          "description": "test", "id": "issue_test",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "url": "https://aidp-test.haier.net/haier/issue/XN3RJ-TEST"}]
             async def get_issue_full(self, identifier):
                 return {"identifier": identifier, "id": "issue_test",
@@ -357,6 +360,7 @@ class TestS7FallbackFlowComments:
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-TEST", "title": "test",
                          "description": "test", "id": "issue_test",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "url": "https://aidp-test.haier.net/haier/issue/XN3RJ-TEST"}]
             async def get_issue_full(self, identifier):
                 return {"identifier": identifier, "id": "issue_test",
@@ -411,6 +415,7 @@ class TestS7FallbackFlowComments:
             async def list_issues_by_state(self, team, state_filter=None):
                 return [{"identifier": "XN3RJ-TEST", "title": "test",
                          "description": "test", "id": "issue_test",
+                         "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
                          "url": "https://aidp-test.haier.net/haier/issue/XN3RJ-TEST"}]
             async def get_issue_full(self, identifier):
                 return {"identifier": identifier, "id": "issue_test",

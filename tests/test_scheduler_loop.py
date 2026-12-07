@@ -48,6 +48,8 @@ def _make_requirement(identifier="XN3RJ-75754", title="需求A", state="待开�
         "title": title,
         "description": f"实现 {title}",
         "state": {"name": state},
+        # 策略闸门 v1：测试事项默认带"缺陷"类型标签（白名单内，正常处理）
+        "labels": [{"id": "label_1791618251929638791", "name": "缺陷"}],
         "url": f"https://aidp-test.haier.net/issue/{identifier}",
         "attachments": [
             {
