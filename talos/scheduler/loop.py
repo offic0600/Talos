@@ -50,6 +50,25 @@ from talos.scheduler.writeback import (
 )
 
 
+#: 已完成/已取消的事项不再进入规划（2026-12-17 用户决策）。
+_FINISHED_STATE_TYPES = frozenset({"completed", "canceled", "cancelled"})
+_FINISHED_STATE_NAMES = frozenset({"已完成", "已取消", "Duplicate"})
+
+
+def _is_finished_issue(issue: dict) -> bool:
+    """判断事项是否处于已完成/已取消状态。
+
+    Flow 的 state 可能是 dict（含 type/name），也可能缺失；缺失视为未完成。
+    """
+    state = issue.get("state")
+    if not isinstance(state, dict):
+        return False
+    state_type = str(state.get("type") or "").strip().lower()
+    if state_type in _FINISHED_STATE_TYPES:
+        return True
+    return str(state.get("name") or "").strip() in _FINISHED_STATE_NAMES
+
+
 def tick(client: Optional[SchedulerFlowClient] = None) -> None:
     """One scheduler tick (设计 §3.1)."""
     t0 = time.time()
@@ -86,6 +105,12 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
     except Exception as e:
         log_event("error", msg=f"list_issues failed: {e}")
         reqs = []
+
+    # 只排除已完成/已取消的事项，其余状态照常进入规划。
+    scanned = len(reqs)
+    reqs = [req for req in reqs if not _is_finished_issue(req)]
+    if len(reqs) != scanned:
+        log_event("state_filter", skipped=scanned - len(reqs), kept=len(reqs))
 
     roster = get_roster()
 
