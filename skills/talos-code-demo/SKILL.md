@@ -5,12 +5,10 @@ resources:
   memory_mb: 1024
   cpus: 1.0
 completion_contract:
-  artifacts:
-    - path: "${workspace}/src/feature.py"
-      min_bytes: 50
   git:
     branch: "talos/${task_id}"
     require_push: true
+    allowed_paths: ["talos/**", "tests/**", "docs/**"]
   verification:
     required: true
     source: ci
@@ -35,7 +33,7 @@ that implements the feature described in the kanban task body.
 
 1. Clone the repository specified in the task context (the `repo:` line in the body).
 2. Create and switch to branch `talos/${task_id}`.
-3. Write `src/feature.py` implementing the required feature.
+3. 按任务要求修改仓库文件；除任务明确要求的改动外，不要新增无关文件。
 4. Commit and push to the remote branch.
 5. Write the result file at `/task/out/result.json` (see format below).
 

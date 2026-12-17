@@ -262,10 +262,12 @@ def finalize(
         # 用 block_task 而不是 _record_task_failure。
         error_msg = "; ".join(verdict.problems[:5])[:500]
         try:
+            # 内核只接受 capability/dependency/needs_input/transient；
+            # 环境缺陷（模型端点不可达等）归入 capability，避免重启循环。
             kb.block_task(
                 conn, task_id,
                 reason=error_msg,
-                kind="environment",
+                kind="capability",
             )
             kernel_ok = True
             new_status = "blocked"

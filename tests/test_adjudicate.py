@@ -1076,3 +1076,77 @@ class TestAdjudicatorDefectWording:
             f"Problem must start with '[裁决器]', got: {verdict.problems[0]}"
         )
 
+
+
+class TestAllowedPaths:
+    """「无多余改动」校验：分支改动必须落在声明许可范围内。"""
+
+    def test_flags_files_outside_allowed_paths(self, tmp_path):
+        from talos.executor.adjudicate import check_allowed_paths
+
+        decl = make_decl(
+            git=GitSpec(branch="talos/t_test", allowed_paths=["talos/**", "tests/**"]),
+            deliverables=[DeliverableSpec(
+                kind="git_branch",
+                repo="https://hgit.haier.net/S05190/talos-pilot.git",
+                branch="talos/t_test",
+            )],
+        )
+        bundle = make_bundle(tmp_path)
+
+        with patch("talos.executor.adjudicate._gitlab_default_branch", return_value="main"), \
+             patch("talos.executor.adjudicate._gitlab_merge_base", return_value=None), \
+             patch("talos.executor.adjudicate._gitlab_changed_paths",
+                   return_value=["tests/test_core.py", "src/feature.py"]):
+            problems, defects, _ = check_allowed_paths(decl, bundle)
+
+        assert defects == []
+        assert len(problems) == 1
+        assert "src/feature.py" in problems[0]
+        assert "tests/test_core.py" not in problems[0]
+
+    def test_passes_when_all_paths_allowed(self, tmp_path):
+        from talos.executor.adjudicate import check_allowed_paths
+
+        decl = make_decl(
+            git=GitSpec(branch="talos/t_test", allowed_paths=["talos/**", "tests/**"]),
+            deliverables=[DeliverableSpec(
+                kind="git_branch",
+                repo="https://hgit.haier.net/S05190/talos-pilot.git",
+                branch="talos/t_test",
+            )],
+        )
+        bundle = make_bundle(tmp_path)
+
+        with patch("talos.executor.adjudicate._gitlab_default_branch", return_value="main"), \
+             patch("talos.executor.adjudicate._gitlab_merge_base", return_value=None), \
+             patch("talos.executor.adjudicate._gitlab_changed_paths",
+                   return_value=["talos/core.py", "tests/test_core.py"]):
+            problems, defects, _ = check_allowed_paths(decl, bundle)
+
+        assert problems == []
+        assert defects == []
+
+    def test_api_failure_is_degraded_not_unmet(self, tmp_path):
+        from talos.executor.adjudicate import check_allowed_paths
+
+        decl = make_decl(
+            git=GitSpec(branch="talos/t_test", allowed_paths=["tests/**"]),
+            deliverables=[DeliverableSpec(
+                kind="git_branch",
+                repo="https://hgit.haier.net/S05190/talos-pilot.git",
+                branch="talos/t_test",
+            )],
+        )
+        bundle = make_bundle(tmp_path)
+
+        def boom(*a, **kw):
+            raise RuntimeError("unreachable")
+
+        with patch("talos.executor.adjudicate._gitlab_default_branch", return_value="main"), \
+             patch("talos.executor.adjudicate._gitlab_merge_base", return_value=None), \
+             patch("talos.executor.adjudicate._gitlab_changed_paths", side_effect=boom):
+            problems, defects, _ = check_allowed_paths(decl, bundle)
+
+        assert problems == []
+        assert len(defects) == 1

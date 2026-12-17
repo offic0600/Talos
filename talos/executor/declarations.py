@@ -64,6 +64,9 @@ class ArtifactSpec:
 class GitSpec:
     branch: str = ""
     require_push: bool = True
+    # 非空时，裁决器用 GitLab compare 核对分支改动范围：
+    # 任何不匹配这些通配符的文件都算“多余改动”。
+    allowed_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -309,6 +312,11 @@ def load_declarations(skills: Optional[list[str]], task: Any = None) -> Declarat
                     merged.git.branch = branch
                 if git.get("require_push", True):
                     merged.git.require_push = True
+                allowed = git.get("allowed_paths")
+                if isinstance(allowed, list):
+                    for pat in allowed:
+                        if isinstance(pat, str) and pat:
+                            merged.git.allowed_paths.append(_substitute(pat, task))
 
             # verification
             ver = cc.get("verification", {})

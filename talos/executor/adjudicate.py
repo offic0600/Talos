@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import time
+from fnmatch import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -733,6 +734,109 @@ def _gitlab_pipelines(project_id: str, branch: str, sha: Optional[str] = None) -
         return None
 
 
+def _gitlab_default_branch(project_id: str) -> Optional[str]:
+    """Return the project's default branch, or None on API failure."""
+    if not GITLAB_ADMIN_TOKEN:
+        return None
+    url = f"{GITLAB_URL}/api/v4/projects/{project_id}"
+    req = Request(url)
+    req.add_header("PRIVATE-TOKEN", GITLAB_ADMIN_TOKEN)
+    try:
+        with urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read()).get("default_branch")
+    except Exception:
+        return None
+
+
+def _gitlab_merge_base(project_id: str, a: str, b: str) -> Optional[str]:
+    """Return the merge-base SHA of two refs, or None on API failure."""
+    if not GITLAB_ADMIN_TOKEN:
+        return None
+    import urllib.parse
+    qa = urllib.parse.quote(a, safe="")
+    qb = urllib.parse.quote(b, safe="")
+    url = (
+        f"{GITLAB_URL}/api/v4/projects/{project_id}/repository/merge_base"
+        f"?refs[]={qa}&refs[]={qb}"
+    )
+    req = Request(url)
+    req.add_header("PRIVATE-TOKEN", GITLAB_ADMIN_TOKEN)
+    try:
+        with urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read()).get("id")
+    except Exception:
+        return None
+
+
+def _gitlab_changed_paths(project_id: str, base: str, head: str) -> list[str]:
+    """List paths changed between *base* and *head* (GitLab compare API)."""
+    if not GITLAB_ADMIN_TOKEN:
+        raise RuntimeError("GitLab token not configured (TALOS_GITLAB_ADMIN_TOKEN)")
+    import urllib.parse
+    url = (
+        f"{GITLAB_URL}/api/v4/projects/{project_id}/repository/compare"
+        f"?from={urllib.parse.quote(base, safe='')}"
+        f"&to={urllib.parse.quote(head, safe='')}"
+    )
+    req = Request(url)
+    req.add_header("PRIVATE-TOKEN", GITLAB_ADMIN_TOKEN)
+    try:
+        with urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read())
+    except Exception as e:
+        raise RuntimeError(f"GitLab compare API unreachable: {e}")
+    paths: list[str] = []
+    for d in data.get("diffs", []):
+        if d.get("deleted_file"):
+            paths.append(d.get("old_path", ""))
+        else:
+            paths.append(d.get("new_path", ""))
+    return [p for p in paths if p]
+
+
+def check_allowed_paths(
+    decl: Declaration, bundle: CollectedBundle
+) -> tuple[list[str], list[str], list[dict]]:
+    """Fail when the branch changes files outside ``git.allowed_paths``.
+
+    Patterns are shell-style globs relative to the repo root; empty list
+    disables the check. API failures are defects (degraded), never unmet.
+    """
+    problems: list[str] = []
+    defects: list[str] = []
+    patterns = decl.git.allowed_paths
+    if not patterns:
+        return problems, defects, []
+
+    repo = _get_injected_repo(decl)
+    project_id = _project_id_from_url(repo) if repo else None
+    if not project_id or not decl.git.branch:
+        return problems, defects, []
+
+    base = _gitlab_default_branch(project_id)
+    if not base:
+        defects.append("[裁决器] 无法获取默认分支，跳过改动范围核对")
+        return problems, defects, []
+    # 用 merge-base 比较，避免主干前进后把主干改动算成本分支的多余改动。
+    base_sha = _gitlab_merge_base(project_id, base, decl.git.branch) or base
+    try:
+        changed = _gitlab_changed_paths(project_id, base_sha, decl.git.branch)
+    except RuntimeError as e:
+        defects.append(f"[裁决器] 无法核对改动范围：{e}（不代表执行环境有问题）")
+        return problems, defects, []
+
+    extra = [
+        p for p in changed
+        if not any(fnmatch(p, pat) for pat in patterns)
+    ]
+    if extra:
+        problems.append(
+            "超出许可范围的改动: " + ", ".join(sorted(extra))
+            + f"（许可: {', '.join(patterns)}）"
+        )
+    return problems, defects, []
+
+
 def _gitlab_ci_file_exists(project_id: str, branch: str) -> Optional[bool]:
     """Check if .gitlab-ci.yml exists on the given branch.
 
@@ -822,6 +926,7 @@ def adjudicate(
         ("result_file", check_result_file),
         ("artifacts", check_artifacts),
         ("git_pushed", check_git_pushed),
+        ("allowed_paths", check_allowed_paths),
         ("verification", check_verification),
         ("deliverables", check_deliverables),
     ]

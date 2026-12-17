@@ -112,6 +112,7 @@ class SchedulerFlowClient(FlowClient):
         })
         if result is None:
             raise RuntimeError(f"Flow save_issue_labels returned None for {identifier}")
+        self._issue_cache.pop(identifier, None)
         return self._parse_result(result)
 
     async def create_issue_label(self, name: str) -> dict:
@@ -173,6 +174,7 @@ class SchedulerFlowClient(FlowClient):
         })
         if result is None:
             raise RuntimeError(f"Flow set_issue_state returned None for {identifier}")
+        self._issue_cache.pop(identifier, None)
         return self._parse_result(result)
 
     async def list_issues_by_state(self, team: str, state_filter: Optional[dict] = None) -> list[dict]:

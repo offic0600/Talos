@@ -490,6 +490,14 @@ def handle_blocked(
         log_event("warn", msg=f"blocked task {task_id} has no platform_id in body")
         return
 
+    # 同一阻塞事件只处理一次：回写完成后不再逐轮调用模型。
+    from talos.scheduler.board import has_writeback_marker
+
+    event_id = get_latest_block_event_id(task_id)
+    wb_key = str(event_id) if event_id else platform_id
+    if has_writeback_marker(task_id, "blocked", wb_key):
+        return
+
     # Build blocked envelope
     env = build_envelope(
         event="blocked_task",
