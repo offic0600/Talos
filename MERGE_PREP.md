@@ -174,3 +174,31 @@
 - **验收套件**：31 通过 / 0 未验 / 1 不适用（M11：黑盒下无法无侵入复现，由单元测试覆盖）
 - **最终表**：`docs/dd2/ACC_TABLE_final.md`（docs 不进 git，由 `--render-final` 从 `results.jsonl` 机械生成）
 - **提交数**：feat/executor-v1 相对 main 共 80 个提交
+
+---
+
+## 6. 第三批（调度器 v1）合并状态（2026-12-17）
+
+- **分支**：`feat/scheduler-v1`，当前 HEAD `932f6af`，已推送远端（`origin/feat/scheduler-v1` 与本地同点）。
+- 本轮后续提交以实际为准；合并前按远端分支头重新核对本节清单。
+
+### 6.1 最近提交
+
+| 提交 | 内容 |
+|------|------|
+| `932f6af` | 裁决补「无多余改动」校验；消除阻塞回写重复调用（R25–R28） |
+| `582cbc5` | `get_issue_labels` 兼容 `get_issue` 的字符串标签形态 |
+| `c69e4eb` | 回写保留原有标签；事项状态随生命周期流转 |
+| `78bd7f2` | 调度器接入事项类型路由策略（四类白名单生效） |
+| `72227ff` | 事项类型路由策略 v1（`routing.yaml` + `PolicyLoader`） |
+
+### 6.2 v1.5 修复（R25–R29）
+
+| # | 修复 | 落点 | 状态 |
+|---|------|------|------|
+| R25 | 裁决按技能声明的 `allowed_paths`，用 GitLab merge-base + compare 核对分支改动范围；演示技能去掉强制产物 `src/feature.py` | `talos/executor/adjudicate.py`、`talos/executor/declarations.py`、`skills/talos-code-demo/SKILL.md` | 已随 `932f6af` 落地 |
+| R26 | 环境类阻塞由内核不支持的 `environment` 改记 `capability`，避免重启循环 | `talos/executor/finalize.py` | 已随 `932f6af` 落地 |
+| R27 | 同一阻塞事件按 `event_id` 检测已回写标记，已回写则跳过模型调用 | `talos/scheduler/loop.py` | 已随 `932f6af` 落地 |
+| R28 | Flow 写标签/状态成功后，失效该需求的本轮回读缓存 | `talos/scheduler/flow.py` | 已随 `932f6af` 落地 |
+| R29 | §3.1 扫描范围改为只排除「已完成 / 已取消 / Duplicate」，不再只扫「待开始」 | `docs/dd3/详细设计-第三批-调度器-v1.4.md` §3.1 | ZhaoC 2026-12-17 定方案 2；代码待随本轮后续提交落地 |
+
