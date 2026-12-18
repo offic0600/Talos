@@ -91,6 +91,10 @@ class FakeFlow:
         self.fail_list = fail_list
         self.save_calls = []
         self.list_calls = 0
+        self.label_adds = []
+        self.label_creates = []
+        self.label_removes = []
+        self.state_writes = []
 
     def save_comment_sync(self, identifier, body):
         self.save_calls.append((identifier, body))
@@ -106,19 +110,23 @@ class FakeFlow:
         return list(self.remote)
 
     def add_issue_label_sync(self, identifier, label):
+        self.label_adds.append((identifier, label))
         return {"id": identifier}
 
     def create_issue_label_sync(self, name):
+        self.label_creates.append(name)
         return {"id": "label_1"}
 
     def remove_issue_label_sync(self, identifier, label):
+        self.label_removes.append((identifier, label))
         return {"id": identifier}
 
     def set_issue_state_sync(self, identifier, state):
+        self.state_writes.append((identifier, state))
         return {"id": identifier}
 
 
-def _patch_board(monkeypatch, pending=None):
+def _patch_board(monkeypatch, pending=None, flow_state_write=False):
     """隔离看板状态，并记录已回写/待回写/日志事件。"""
     state = {
         "done": False,
@@ -148,7 +156,7 @@ def _patch_board(monkeypatch, pending=None):
         wb, "log_event",
         lambda kind, **kw: state["events"].append((kind, kw)),
     )
-    monkeypatch.setattr(wb, "FLOW_STATE_WRITE", False)
+    monkeypatch.setattr(wb, "FLOW_STATE_WRITE", flow_state_write)
     return state
 
 
@@ -270,3 +278,168 @@ def test_list_comments_follows_next_cursor(monkeypatch):
     assert calls[1][1] == {
         "issueId": PLATFORM_ID, "cursor": "cursor-2", "limit": 100,
     }
+
+
+# ── 追加：重放路径统一核对远端 ────────────────────────────────────────────
+
+REPLAY_KINDS = [
+    ("planned", PLANNED_BODY, PLATFORM_ID),
+    ("delivered", DELIVERED_BODY, PLATFORM_ID),
+    ("blocked", NEEDS_HUMAN_BODY, "e1"),
+]
+
+
+@pytest.mark.parametrize("kind,body,key", REPLAY_KINDS)
+def test_replay_comment_skips_when_remote_has_text(monkeypatch, kind, body, key):
+    state = _patch_board(monkeypatch)
+    client = FakeFlow(remote_bodies=[body], fail_write=True)
+
+    assert wb.replay_comment(
+        client, PLATFORM_ID, TASK_ID, kind, key, body,
+    ) is True
+
+    assert client.save_calls == [], "远端已有同文时重放不得再次发送"
+    assert state["done_calls"] == [(TASK_ID, kind, key)]
+    ok = _events(state, "writeback_ok")[-1]
+    assert ok.get("recovered") is True
+    assert ok.get("replay") is True
+
+
+@pytest.mark.parametrize("kind,body,key", REPLAY_KINDS)
+def test_replay_comment_sends_when_remote_missing(monkeypatch, kind, body, key):
+    state = _patch_board(monkeypatch)
+    client = FakeFlow(remote_bodies=[])
+
+    assert wb.replay_comment(
+        client, PLATFORM_ID, TASK_ID, kind, key, body,
+    ) is True
+
+    assert client.save_calls == [(PLATFORM_ID, body)]
+    assert state["done_calls"] == [(TASK_ID, kind, key)]
+    ok = _events(state, "writeback_ok")[-1]
+    assert ok.get("replay") is True
+    assert "recovered" not in ok
+
+
+def test_replay_comment_logs_failure(monkeypatch):
+    state = _patch_board(monkeypatch)
+    client = FakeFlow(remote_bodies=[], fail_write=True)
+
+    assert wb.replay_comment(
+        client, PLATFORM_ID, TASK_ID, "planned", PLATFORM_ID, PLANNED_BODY,
+    ) is False
+
+    assert state["done_calls"] == []
+    failed = _events(state, "writeback_failed")[-1]
+    assert failed.get("replay") is True
+
+
+def test_replay_writebacks_dedupes_planned_delivered_blocked(monkeypatch):
+    """_replay_writebacks 三条重放都必须走远端核对，不得重复发送。"""
+    from talos.scheduler import board, loop
+
+    state = _patch_board(monkeypatch)
+    monkeypatch.setattr(board, "get_placeholder_task", lambda pid: None)
+    monkeypatch.setattr(
+        board, "get_existing_tasks", lambda pid: [{"task_id": TASK_ID}],
+    )
+    monkeypatch.setattr(board, "has_writeback_marker", lambda *a: False)
+    monkeypatch.setattr(
+        wb, "_get_all_pending_writebacks",
+        lambda tid, kind: [("e1", NEEDS_HUMAN_BODY)] if kind == "blocked" else [],
+    )
+
+    def _pending(task_id, kind, key):
+        return {"planned": PLANNED_BODY, "delivered": DELIVERED_BODY}.get(kind)
+
+    monkeypatch.setattr(wb, "_get_pending_writeback", _pending)
+
+    client = FakeFlow(
+        remote_bodies=[PLANNED_BODY, DELIVERED_BODY, NEEDS_HUMAN_BODY],
+        fail_write=True,
+    )
+
+    loop._replay_writebacks(client, PLATFORM_ID)
+
+    assert client.save_calls == [], "远端已有同文时任何一类重放都不得再发送"
+    recorded = {kind for _, kind, _ in state["done_calls"]}
+    assert recorded == {"planned", "delivered", "blocked"}
+
+
+# ── 追加：恢复时补标签/状态 ──────────────────────────────────────────────
+
+def test_needs_human_recovery_restores_label(monkeypatch):
+    state = _patch_board(monkeypatch, pending=NEEDS_HUMAN_BODY)
+    client = FakeFlow(remote_bodies=[NEEDS_HUMAN_BODY], fail_write=True)
+
+    assert wb.writeback_needs_human(
+        client, PLATFORM_ID, TASK_ID, summary="原因", needed="需要",
+    ) is True
+
+    assert client.save_calls == []
+    assert (PLATFORM_ID, wb.HUMAN_LABEL) in client.label_adds
+
+
+def test_blocked_recovery_restores_label(monkeypatch):
+    state = _patch_board(monkeypatch, pending=NEEDS_HUMAN_BODY)
+    client = FakeFlow(remote_bodies=[NEEDS_HUMAN_BODY], fail_write=True)
+
+    assert wb.writeback_blocked(
+        client, PLATFORM_ID, TASK_ID, event_id="e1",
+        summary="原因", needed="需要",
+    ) is True
+
+    assert client.save_calls == []
+    assert (PLATFORM_ID, wb.HUMAN_LABEL) in client.label_adds
+
+
+@pytest.mark.parametrize(
+    "kind,body,expected_state",
+    [
+        ("planned", PLANNED_BODY, "进行中"),
+        ("delivered", DELIVERED_BODY, "待验收"),
+    ],
+)
+def test_recovery_advances_state_when_enabled(
+    monkeypatch, kind, body, expected_state,
+):
+    state = _patch_board(
+        monkeypatch, pending=body, flow_state_write=True,
+    )
+    client = FakeFlow(remote_bodies=[body], fail_write=True)
+
+    if kind == "planned":
+        ok = wb.writeback_planned(
+            client, PLATFORM_ID, TASK_ID,
+            [{"title": "任务A", "task_id": "t1"}], "理由",
+        )
+    else:
+        ok = wb.writeback_delivered(
+            client, PLATFORM_ID, TASK_ID,
+            [{"kind": "platform_attachment", "name": "spec.md"}],
+        )
+
+    assert ok is True
+    assert client.save_calls == []
+    assert (PLATFORM_ID, expected_state) in client.state_writes
+
+
+def test_write_failure_recovery_restores_side_effects(monkeypatch):
+    """写失败后远端已有同文：needs_human 补标签、planned 补状态。"""
+    state = _patch_board(
+        monkeypatch, pending=None, flow_state_write=True,
+    )
+    client = FakeFlow(remote_bodies=[NEEDS_HUMAN_BODY], fail_write=True)
+
+    assert wb.writeback_needs_human(
+        client, PLATFORM_ID, TASK_ID, summary="原因", needed="需要",
+    ) is True
+    assert (PLATFORM_ID, wb.HUMAN_LABEL) in client.label_adds
+
+    state["done"] = False  # 独立验证 planned，不让上一条已回写标记短路
+    client2 = FakeFlow(remote_bodies=[PLANNED_BODY], fail_write=True)
+    assert wb.writeback_planned(
+        client2, PLATFORM_ID, TASK_ID,
+        [{"title": "任务A", "task_id": "t1"}], "理由",
+    ) is True
+    assert (PLATFORM_ID, "进行中") in client2.state_writes

@@ -956,7 +956,7 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
         get_existing_tasks,
         has_writeback_marker,
     )
-    from talos.scheduler.writeback import _get_pending_writeback, _get_all_pending_writebacks, _record_writeback as _record_writeback_local
+    from talos.scheduler.writeback import _get_pending_writeback, _get_all_pending_writebacks, replay_comment
 
     # Candidate tasks: #0 placeholder + #1+ real tasks
     candidates: list[tuple[str, str]] = []  # (task_id, kind)
@@ -991,10 +991,8 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
         blocked_pendings = _get_all_pending_writebacks(tid, "blocked")
         for event_key, pending_text in blocked_pendings:
             try:
-                client.save_comment_sync(platform_id, pending_text)
-                _record_writeback_local(tid, "blocked", event_key)
-                log_event("writeback_ok", writeback_kind="blocked",
-                         platform_id=platform_id, event_id=event_key, replay=True)
+                replay_comment(client, platform_id, tid, "blocked",
+                               event_key, pending_text)
             except Exception as e:
                 log_event("writeback_failed", writeback_kind="blocked",
                          platform_id=platform_id, event_id=event_key,
@@ -1012,15 +1010,11 @@ def _replay_writebacks(client: SchedulerFlowClient, platform_id: str) -> None:
                 writeback_needs_human(client, platform_id, task_id,
                                     summary="", needed="", raw_body=pending)
             elif kind == "planned":
-                client.save_comment_sync(platform_id, pending)
-                _record_writeback_local(task_id, "planned", platform_id)
-                log_event("writeback_ok", writeback_kind="planned",
-                         platform_id=platform_id, replay=True)
+                replay_comment(client, platform_id, task_id, "planned",
+                               platform_id, pending)
             elif kind == "delivered":
-                client.save_comment_sync(platform_id, pending)
-                _record_writeback_local(task_id, "delivered", platform_id)
-                log_event("writeback_ok", writeback_kind="delivered",
-                         platform_id=platform_id, replay=True)
+                replay_comment(client, platform_id, task_id, "delivered",
+                               platform_id, pending)
         except Exception as e:
             log_event("writeback_failed", writeback_kind=kind,
                      platform_id=platform_id, error=str(e), replay=True)

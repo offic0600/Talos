@@ -162,6 +162,49 @@ def _recover_existing_writeback(
     return True
 
 
+def _ensure_human_label(client: SchedulerFlowClient, platform_id: str) -> None:
+    """合并语义加「需人工介入」标签；标签不存在时先创建再重试。"""
+    try:
+        client.add_issue_label_sync(platform_id, HUMAN_LABEL)
+    except RuntimeError:
+        # Label might not exist — try creating it first
+        try:
+            client.create_issue_label_sync(HUMAN_LABEL)
+            client.add_issue_label_sync(platform_id, HUMAN_LABEL)
+        except RuntimeError as le:
+            log_event("warn", msg=f"label creation failed: {le}")
+
+
+def replay_comment(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    task_id: str,
+    kind: str,
+    key: str,
+    body: str,
+) -> bool:
+    """重放一条「待回写」评论（I19），远端已有同文时不再发送。
+
+    返回 True 表示已回写（含远端核对恢复），False 表示发送失败。
+    """
+    extra = {"event_id": key} if kind == "blocked" else {}
+    if _comment_exists_on_flow(client, platform_id, body):
+        _record_writeback(task_id, kind, key)
+        log_event("writeback_ok", writeback_kind=kind, platform_id=platform_id,
+                  recovered=True, replay=True, **extra)
+        return True
+    try:
+        client.save_comment_sync(platform_id, body)
+    except Exception as e:
+        log_event("writeback_failed", writeback_kind=kind, platform_id=platform_id,
+                  error=str(e), replay=True, **extra)
+        return False
+    _record_writeback(task_id, kind, key)
+    log_event("writeback_ok", writeback_kind=kind, platform_id=platform_id,
+              replay=True, **extra)
+    return True
+
+
 def writeback_planned(
     client: SchedulerFlowClient,
     platform_id: str,
@@ -181,6 +224,8 @@ def writeback_planned(
 
     # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
     if _recover_existing_writeback(client, platform_id, task_id, "planned", platform_id, body):
+        if FLOW_STATE_WRITE:
+            _try_state_write(client, platform_id, "进行中")
         return True
 
     # I19: record pending writeback with full text before attempting Flow
@@ -197,6 +242,8 @@ def writeback_planned(
         # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
         if _comment_exists_on_flow(client, platform_id, body):
             _record_writeback(task_id, "planned", platform_id)
+            if FLOW_STATE_WRITE:
+                _try_state_write(client, platform_id, "进行中")
             log_event("writeback_ok", writeback_kind="planned",
                       platform_id=platform_id, recovered=True)
             return True
@@ -230,6 +277,7 @@ def writeback_needs_human(
 
     # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
     if _recover_existing_writeback(client, platform_id, task_id, "needs_human", wb_key, body):
+        _ensure_human_label(client, platform_id)
         return True
 
     # I19: record pending writeback with full text before attempting Flow
@@ -239,15 +287,7 @@ def writeback_needs_human(
         client.save_comment_sync(platform_id, body)
         # 合并语义加"需人工介入"标签（2026-12-07 修复：整体覆盖会抹掉
         # 事项类型标签等用户标签；先读当前标签再合并写回）
-        try:
-            client.add_issue_label_sync(platform_id, HUMAN_LABEL)
-        except RuntimeError:
-            # Label might not exist — try creating it first
-            try:
-                client.create_issue_label_sync(HUMAN_LABEL)
-                client.add_issue_label_sync(platform_id, HUMAN_LABEL)
-            except RuntimeError as le:
-                log_event("warn", msg=f"label creation failed: {le}")
+        _ensure_human_label(client, platform_id)
         _record_writeback(task_id, "needs_human", wb_key)
         log_event("writeback_ok", writeback_kind="needs_human", platform_id=platform_id)
         return True
@@ -255,6 +295,7 @@ def writeback_needs_human(
         # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
         if _comment_exists_on_flow(client, platform_id, body):
             _record_writeback(task_id, "needs_human", wb_key)
+            _ensure_human_label(client, platform_id)
             log_event("writeback_ok", writeback_kind="needs_human",
                       platform_id=platform_id, recovered=True)
             return True
@@ -285,6 +326,7 @@ def writeback_blocked(
 
     # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
     if _recover_existing_writeback(client, platform_id, task_id, "blocked", key, body):
+        _ensure_human_label(client, platform_id)
         return True
 
     # I19: record pending writeback with full text before attempting Flow
@@ -293,14 +335,7 @@ def writeback_blocked(
     try:
         client.save_comment_sync(platform_id, body)
         # 合并语义加"需人工介入"标签（同 needs_human，保留原有标签）
-        try:
-            client.add_issue_label_sync(platform_id, HUMAN_LABEL)
-        except RuntimeError:
-            try:
-                client.create_issue_label_sync(HUMAN_LABEL)
-                client.add_issue_label_sync(platform_id, HUMAN_LABEL)
-            except RuntimeError as le:
-                log_event("warn", msg=f"label creation failed: {le}")
+        _ensure_human_label(client, platform_id)
         _record_writeback(task_id, "blocked", key)
         log_event("writeback_ok", writeback_kind="blocked", platform_id=platform_id,
                   event_id=event_id)
@@ -309,6 +344,7 @@ def writeback_blocked(
         # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
         if _comment_exists_on_flow(client, platform_id, body):
             _record_writeback(task_id, "blocked", key)
+            _ensure_human_label(client, platform_id)
             log_event("writeback_ok", writeback_kind="blocked",
                       platform_id=platform_id, event_id=event_id, recovered=True)
             return True
@@ -363,6 +399,8 @@ def writeback_delivered(
 
     # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
     if _recover_existing_writeback(client, platform_id, task_id, "delivered", platform_id, body):
+        if FLOW_STATE_WRITE:
+            _try_state_write(client, platform_id, "待验收")
         return True
 
     # I19: record pending writeback with full text before attempting Flow
@@ -385,6 +423,8 @@ def writeback_delivered(
         # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
         if _comment_exists_on_flow(client, platform_id, body):
             _record_writeback(task_id, "delivered", platform_id)
+            if FLOW_STATE_WRITE:
+                _try_state_write(client, platform_id, "待验收")
             log_event("writeback_ok", writeback_kind="delivered",
                       platform_id=platform_id, recovered=True)
             return True
