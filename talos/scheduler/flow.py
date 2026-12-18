@@ -99,6 +99,38 @@ class SchedulerFlowClient(FlowClient):
             raise RuntimeError(f"Flow save_comment returned None for {identifier}")
         return self._parse_result(result)
 
+    async def list_comments(self, identifier: str) -> list[dict]:
+        """读取事项的全部评论（回写前核对远端，避免重复评论）。
+
+        调用 Flow MCP ``list_comments``，按 ``nextCursor`` 翻页直到取尽。
+        实测 ``issueId`` 可直接接受 identifier（如 X9EZE-32054），无需先
+        解析内部 id。
+
+        Returns:
+            list[dict]: 评论对象列表，``body`` 字段为正文。
+
+        Raises:
+            RuntimeError: 连接失败、MCP 报错或返回结构不可解析。
+        """
+        comments: list[dict] = []
+        args: dict = {"issueId": identifier, "limit": 100}
+        while True:
+            result = await self._call_tool("list_comments", args)
+            if result is None:
+                raise RuntimeError(f"Flow list_comments returned None for {identifier}")
+            data = self._parse_result(result)
+            items = data.get("items")
+            if not isinstance(items, list):
+                raise RuntimeError(
+                    f"Flow list_comments returned no items for {identifier}"
+                )
+            comments.extend(item for item in items if isinstance(item, dict))
+            next_cursor = data.get("nextCursor")
+            if not next_cursor:
+                break
+            args = {"issueId": identifier, "cursor": next_cursor, "limit": 100}
+        return comments
+
     async def save_issue_labels(self, identifier: str, labels: list[str]) -> dict:
         """Set labels on a Flow issue (§5 needs_human label).
 
@@ -249,6 +281,9 @@ def run_async(coro):
 def _save_comment_sync(self, identifier: str, body: str) -> dict:
     return run_async(self.save_comment(identifier, body))
 
+def _list_comments_sync(self, identifier: str) -> list[dict]:
+    return run_async(self.list_comments(identifier))
+
 def _save_issue_labels_sync(self, identifier: str, labels: list[str]) -> dict:
     return run_async(self.save_issue_labels(identifier, labels))
 
@@ -269,6 +304,7 @@ def _call_tool_sync(self, tool_name: str, arguments: dict) -> Any:
 
 # Attach sync wrappers to the class
 SchedulerFlowClient.save_comment_sync = _save_comment_sync
+SchedulerFlowClient.list_comments_sync = _list_comments_sync
 SchedulerFlowClient.save_issue_labels_sync = _save_issue_labels_sync
 SchedulerFlowClient.create_issue_label_sync = _create_issue_label_sync
 SchedulerFlowClient.add_issue_label_sync = _add_issue_label_sync

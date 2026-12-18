@@ -55,7 +55,7 @@ class FlowClient:
         http_client = httpx.AsyncClient(
             auth=provider,
             follow_redirects=True,
-            timeout=httpx.Timeout(30, read=300),
+            timeout=httpx.Timeout(30, read=20),
         )
         return http_client, streamable_http_client, ClientSession
 

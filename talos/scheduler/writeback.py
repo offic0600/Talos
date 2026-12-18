@@ -108,6 +108,60 @@ def _get_all_pending_writebacks(task_id: str, kind: str) -> list[tuple[str, str]
     return results
 
 
+def _comment_exists_on_flow(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    body: str,
+) -> bool:
+    """判断远端是否已有正文完全相同的评论（回写去重）。
+
+    读取失败时返回 False：不能因为查不到就把一条从未写成功的评论
+    当成已写，阻断正常回写。失败本身记一条 warn，带
+    ``remote_check_failed=True``，便于审计。
+    """
+    try:
+        comments = client.list_comments_sync(platform_id)
+    except Exception as e:
+        log_event(
+            "warn",
+            msg=f"remote comment check failed for {platform_id}: {e}",
+            platform_id=platform_id,
+            remote_check_failed=True,
+        )
+        return False
+    for comment in comments:
+        if isinstance(comment, dict) and comment.get("body") == body:
+            return True
+    return False
+
+
+def _recover_existing_writeback(
+    client: SchedulerFlowClient,
+    platform_id: str,
+    task_id: str,
+    kind: str,
+    key: str,
+    body: str,
+) -> bool:
+    """重试路径：远端已有同文时直接记为已回写，不再重复发送。
+
+    只有本地存在「待回写」标记（说明此前尝试过）时才查远端。
+    返回 True 表示已恢复完成，调用方应立即返回 True。
+    """
+    if _get_pending_writeback(task_id, kind, key) is None:
+        return False
+    if not _comment_exists_on_flow(client, platform_id, body):
+        return False
+    _record_writeback(task_id, kind, key)
+    log_event(
+        "writeback_ok",
+        writeback_kind=kind,
+        platform_id=platform_id,
+        recovered=True,
+    )
+    return True
+
+
 def writeback_planned(
     client: SchedulerFlowClient,
     platform_id: str,
@@ -125,6 +179,10 @@ def writeback_planned(
     titles = "; ".join(f"{t.get('title', '')} ({t.get('task_id', '')})" for t in tasks)
     body = f"[Talos] 已规划 {len(tasks)} 个任务：{titles}；理由：{reason}"
 
+    # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
+    if _recover_existing_writeback(client, platform_id, task_id, "planned", platform_id, body):
+        return True
+
     # I19: record pending writeback with full text before attempting Flow
     _record_pending_writeback(task_id, "planned", platform_id, body)
 
@@ -136,6 +194,12 @@ def writeback_planned(
         log_event("writeback_ok", writeback_kind="planned", platform_id=platform_id)
         return True
     except Exception as e:
+        # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
+        if _comment_exists_on_flow(client, platform_id, body):
+            _record_writeback(task_id, "planned", platform_id)
+            log_event("writeback_ok", writeback_kind="planned",
+                      platform_id=platform_id, recovered=True)
+            return True
         log_event("writeback_failed", writeback_kind="planned", platform_id=platform_id, error=str(e))
         return False
 
@@ -164,6 +228,10 @@ def writeback_needs_human(
 
     body = raw_body if raw_body is not None else f"[Talos] 需人工介入：{summary}；需要：{needed}"
 
+    # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
+    if _recover_existing_writeback(client, platform_id, task_id, "needs_human", wb_key, body):
+        return True
+
     # I19: record pending writeback with full text before attempting Flow
     _record_pending_writeback(task_id, "needs_human", wb_key, body)
 
@@ -184,6 +252,12 @@ def writeback_needs_human(
         log_event("writeback_ok", writeback_kind="needs_human", platform_id=platform_id)
         return True
     except Exception as e:
+        # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
+        if _comment_exists_on_flow(client, platform_id, body):
+            _record_writeback(task_id, "needs_human", wb_key)
+            log_event("writeback_ok", writeback_kind="needs_human",
+                      platform_id=platform_id, recovered=True)
+            return True
         log_event("writeback_failed", writeback_kind="needs_human", platform_id=platform_id, error=str(e))
         return False
 
@@ -209,6 +283,10 @@ def writeback_blocked(
 
     body = raw_body if raw_body is not None else f"[Talos] 需人工介入：{summary}；需要：{needed}"
 
+    # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
+    if _recover_existing_writeback(client, platform_id, task_id, "blocked", key, body):
+        return True
+
     # I19: record pending writeback with full text before attempting Flow
     _record_pending_writeback(task_id, "blocked", key, body)
 
@@ -228,6 +306,12 @@ def writeback_blocked(
                   event_id=event_id)
         return True
     except Exception as e:
+        # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
+        if _comment_exists_on_flow(client, platform_id, body):
+            _record_writeback(task_id, "blocked", key)
+            log_event("writeback_ok", writeback_kind="blocked",
+                      platform_id=platform_id, event_id=event_id, recovered=True)
+            return True
         log_event("writeback_failed", writeback_kind="blocked", platform_id=platform_id,
                   event_id=event_id, error=str(e))
         return False
@@ -277,6 +361,10 @@ def writeback_delivered(
 
     body = f"[Talos] 已交付：{'; '.join(parts)}"
 
+    # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
+    if _recover_existing_writeback(client, platform_id, task_id, "delivered", platform_id, body):
+        return True
+
     # I19: record pending writeback with full text before attempting Flow
     _record_pending_writeback(task_id, "delivered", platform_id, body)
 
@@ -294,6 +382,12 @@ def writeback_delivered(
         log_event("writeback_ok", writeback_kind="delivered", platform_id=platform_id)
         return True
     except Exception as e:
+        # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
+        if _comment_exists_on_flow(client, platform_id, body):
+            _record_writeback(task_id, "delivered", platform_id)
+            log_event("writeback_ok", writeback_kind="delivered",
+                      platform_id=platform_id, recovered=True)
+            return True
         log_event("writeback_failed", writeback_kind="delivered", platform_id=platform_id, error=str(e))
         return False
 
