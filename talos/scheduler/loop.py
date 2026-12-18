@@ -36,11 +36,13 @@ from talos.scheduler.board import (
     get_latest_fingerprint,
     get_placeholder_task,
     get_roster,
+    get_task,
     get_triage_tasks,
     is_block_loop,
     is_proposal,
     requirements_all_done,
 )
+from talos.executor.declarations import parse_binding_block
 from talos.scheduler.validate import validate, ValidationError
 from talos.scheduler.writeback import (
     writeback_blocked,
@@ -53,6 +55,9 @@ from talos.scheduler.writeback import (
 #: 已完成/已取消的事项不再进入规划（2026-12-17 用户决策）。
 _FINISHED_STATE_TYPES = frozenset({"completed", "canceled", "cancelled"})
 _FINISHED_STATE_NAMES = frozenset({"已完成", "已取消", "Duplicate"})
+
+#: 提案转正式任务时继承/合并的绑定字段（顺序固定）。
+_PROPOSAL_BINDING_FIELDS = ("platform_id", "platform_url", "repo", "tenant")
 
 
 def _is_finished_issue(issue: dict) -> bool:
@@ -599,9 +604,26 @@ def handle_proposal(
     """Handle an instance-proposed subtask (§3.7)."""
     task_id = task["id"]
     body = task.get("body", "")
-    platform_id = _extract_platform_id_from_body(body)
-    proposal_of = _extract_field_from_body(body, "proposal_of")
+    own_bindings = parse_binding_block(body)
+    proposal_of = own_bindings.get("proposal_of") or _extract_field_from_body(
+        body, "proposal_of")
 
+    # Merge bindings: parent task first, proposal's own values override.
+    bindings: dict[str, str] = {}
+    parent = get_task(proposal_of) if proposal_of else None
+    if parent:
+        parent_bindings = parse_binding_block(parent.get("body", "") or "")
+        for field in _PROPOSAL_BINDING_FIELDS:
+            value = parent_bindings.get(field)
+            if value:
+                bindings[field] = value
+    for field in _PROPOSAL_BINDING_FIELDS:
+        value = own_bindings.get(field) or _extract_field_from_body(body, field)
+        if value:
+            bindings[field] = value
+    bindings.setdefault("tenant", FLOW_TEAM)
+
+    platform_id = bindings.get("platform_id", "")
     if not platform_id:
         log_event("warn", msg=f"proposal task {task_id} has no platform_id")
         return
@@ -609,7 +631,7 @@ def handle_proposal(
     env = build_envelope(
         event="proposed_subtask",
         requirement={"identifier": platform_id, "title": task.get("title", ""), "description": body},
-        bindings={"tenant": FLOW_TEAM, "platform_id": platform_id},
+        bindings=bindings,
         roster=roster,
         existing_tasks=get_existing_tasks(platform_id),
         proposal={
@@ -685,7 +707,7 @@ def handle_proposal(
         # Create formal task, archive proposal
         # v1.3 R12: idempotency_key = <pid>#p<proposal_task_id>
         _create_tasks(client, platform_id, {"identifier": platform_id}, decision,
-                      {"tenant": FLOW_TEAM, "platform_id": platform_id},
+                      bindings,
                       proposal_task_id=task_id)
         _archive_task(task_id)
         log_event("planned", platform_id=platform_id, source="proposal")

@@ -1201,8 +1201,8 @@ class TestSelfReportedSummaryLabeled:
 
         comment = _format_comment(verdict, "t_test", 1)
 
-        # 验证: 分支链接来自已验证 artifact
-        assert "分支: https://example.com/repo.git/-/tree/talos/t_test" in comment
+        # 验证: 分支链接来自已验证 artifact（网页链接不带 .git）
+        assert "分支: https://example.com/repo/-/tree/talos/t_test" in comment
         # 验证: 自述摘要带前缀标记
         assert "以下为实例自述，未经验证：" in comment, (
             f"Missing self-reported label in: {comment}"

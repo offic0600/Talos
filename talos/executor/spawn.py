@@ -231,6 +231,10 @@ def _build_context_md(task: Any, decl: Declaration) -> str:
         '  "self_check": {"verification_ran": true, "notes": "仅参考，不作裁决依据"} }\n'
         "```"
     )
+    parts.append(
+        "\nsubtasks 只填本次没有完成、建议后续执行的工作；"
+        "已经完成或本次已交付的步骤不要写进来；没有这样的工作就留空数组。"
+    )
 
     return "\n".join(parts)
 

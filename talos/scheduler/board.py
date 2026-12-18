@@ -97,6 +97,31 @@ def get_placeholder_task(platform_id: str) -> Optional[dict]:
         conn.close()
 
 
+def get_task(task_id: str) -> Optional[dict]:
+    """Read one task by id (read-only).
+
+    Returns id/title/body/status/idempotency_key, or None if absent.
+    """
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT id, title, body, status, idempotency_key "
+            "FROM tasks WHERE id = ?",
+            (task_id,)
+        ).fetchone()
+        if row:
+            return {
+                "id": row["id"],
+                "title": row["title"],
+                "body": row["body"] or "",
+                "status": row["status"],
+                "idempotency_key": row["idempotency_key"] or "",
+            }
+        return None
+    finally:
+        conn.close()
+
+
 def get_roster() -> list[dict]:
     """Build the skill roster from ~/.hermes/skills/*/SKILL.md frontmatter.
 

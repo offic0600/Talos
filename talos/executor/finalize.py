@@ -27,7 +27,9 @@ from talos.executor.constants import (
     EXECUTOR_AUTHOR,
     format_artifacts_block,
     log_event,
+    normalize_git_web_url,
 )
+from talos.executor.declarations import parse_binding_block
 
 
 def _format_comment(verdict: Verdict, task_id: str, run_id: int) -> str:
@@ -40,7 +42,8 @@ def _format_comment(verdict: Verdict, task_id: str, run_id: int) -> str:
         # Add branch links from artifacts (verified by adjudicator)
         for art in verdict.artifacts:
             if isinstance(art, dict) and art.get("kind") == "git_branch":
-                parts.append(f"分支: {art.get('repo', '')}/-/tree/{art.get('branch', '')}")
+                repo = normalize_git_web_url(art.get("repo", ""))
+                parts.append(f"分支: {repo}/-/tree/{art.get('branch', '')}")
         if verdict.summary:
             parts.append("以下为实例自述，未经验证：")
             parts.append(verdict.summary[:500])
@@ -92,6 +95,29 @@ def _format_blocked_comment(verdict: Verdict, task_id: str, run_id: int,
     return "\n".join(parts)
 
 
+#: Binding fields a subtask inherits from its parent (fixed order).
+_SUBTASK_BINDING_FIELDS = ("platform_id", "platform_url", "repo", "tenant")
+
+
+def _parent_binding_fields(conn: Any, task_id: str) -> dict[str, str]:
+    """Read the parent task's ---talos--- binding block.
+
+    Any failure (task unreadable, malformed block) degrades to an empty dict
+    so subtask creation falls back to proposal_of only.
+    """
+    try:
+        from hermes_cli.kanban_db import get_task
+
+        parent = get_task(conn, task_id)
+        body = getattr(parent, "body", "") if parent is not None else ""
+        parsed = parse_binding_block(body or "")
+    except Exception as e:
+        log_event("error", task_id=task_id,
+                  msg=f"read parent binding block failed: {e}")
+        return {}
+    return {f: parsed[f] for f in _SUBTASK_BINDING_FIELDS if parsed.get(f)}
+
+
 def _create_subtasks(conn: Any, task_id: str, verdict: Verdict) -> None:
     """Create subtasks declared in result.json (§3 interface signatures).
 
@@ -115,6 +141,18 @@ def _create_subtasks(conn: Any, task_id: str, verdict: Verdict) -> None:
         log_event("error", task_id=task_id,
                   msg=f"实例请求创建 {requested} 个子任务，超出上限 {MAX_SUBTASKS}，已截断")
 
+    # E2: subtasks inherit the parent's requirement bindings so the scheduler
+    # can route them without re-reading the Flow issue.
+    parent_bindings = _parent_binding_fields(conn, task_id)
+    binding_lines = ["---talos---"]
+    for field in _SUBTASK_BINDING_FIELDS:
+        value = parent_bindings.get(field)
+        if value:
+            binding_lines.append(f"{field}: {value}")
+    binding_lines.append(f"proposal_of: {task_id}")
+    binding_lines.append("---")
+    binding_block = "\n".join(binding_lines) + "\n\n"
+
     created_count = 0
     for st in verdict.subtasks:
         if created_count >= MAX_SUBTASKS:
@@ -125,16 +163,10 @@ def _create_subtasks(conn: Any, task_id: str, verdict: Verdict) -> None:
         if not title:
             continue
         try:
-            # E2: Build body with binding block (proposal_of) + suggestion line.
             # Skills are NOT passed through — subtask goes to triage for human
             # to decide which skills to assign (I6/§6 E2).
             original_body = st.get("body") or ""
             skills_str = ", ".join(st.get("skills", [])) if st.get("skills") else "（无）"
-            binding_block = (
-                f"---talos---\n"
-                f"proposal_of: {task_id}\n"
-                f"---\n\n"
-            )
             body = f"{binding_block}{original_body}\n\n实例建议组件：{skills_str}"
             child_id = create_task(
                 conn,

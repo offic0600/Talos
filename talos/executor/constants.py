@@ -211,6 +211,20 @@ def parse_container_name(name: str) -> Optional[tuple[str, int]]:
 ARTIFACT_MARKER = "已验证制品："
 
 
+def normalize_git_web_url(repo: str) -> str:
+    """Normalize a repo reference to the GitLab web URL form.
+
+    Strips surrounding whitespace, trailing slashes and a trailing ``.git``.
+    ``https://host/group/proj.git/`` and ``https://host/group/proj`` both
+    become ``https://host/group/proj``.
+    """
+    url = (repo or "").strip()
+    url = url.rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-len(".git")]
+    return url.rstrip("/")
+
+
 def format_artifact_line(art: dict) -> str:
     """Format a single verified artifact as one line for the summary block.
 
@@ -221,7 +235,7 @@ def format_artifact_line(art: dict) -> str:
     """
     kind = art.get("kind", "")
     if kind == "git_branch":
-        repo = art.get("repo", "")
+        repo = normalize_git_web_url(art.get("repo", ""))
         branch = art.get("branch", "")
         return f"分支: {repo}/-/tree/{branch}"
     elif kind == "pipeline":

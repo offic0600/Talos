@@ -25,6 +25,7 @@ from talos.scheduler.constants import (
 )
 from talos.scheduler.flow import SchedulerFlowClient
 from talos.scheduler.board import has_writeback_marker, get_task_comments
+from talos.executor.constants import normalize_git_web_url
 
 
 # Label name for human intervention (§5)
@@ -370,7 +371,7 @@ def writeback_delivered(
     parts = []
     for art in artifacts:
         if art.get("kind") == "git_branch":
-            repo = art.get("repo", "")
+            repo = normalize_git_web_url(art.get("repo", ""))
             branch = art.get("branch", "")
             parts.append(f"分支: {repo}/-/tree/{branch}")
         elif art.get("kind") == "pipeline":
