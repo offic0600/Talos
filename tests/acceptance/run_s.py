@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -169,6 +170,29 @@ def _flow_get_comments(identifier: str) -> list[str]:
     return []
 
 
+def _flow_get_comment_items(identifier: str) -> list[dict]:
+    """Read raw comment items on a Flow issue (read-only), keeping body/createdAt."""
+    from talos.scheduler.flow import SchedulerFlowClient
+    import asyncio
+
+    client = SchedulerFlowClient()
+    result = asyncio.run(client._call_tool("list_comments", {"issueId": identifier}))
+    try:
+        data = client._parse_result(result)
+    except RuntimeError:
+        return []
+    if isinstance(data, dict) and "items" in data:
+        items = data["items"]
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = []
+    return [
+        {"body": c.get("body", ""), "createdAt": c.get("createdAt")}
+        for c in items if isinstance(c, dict)
+    ]
+
+
 def _board_count_tasks(platform_id: str) -> int:
     """Count tasks on the board for a platform_id (read-only)."""
     import sqlite3
@@ -188,9 +212,28 @@ def _board_get_tasks(platform_id: str) -> list[dict]:
     conn = sqlite3.connect(str(KANBAN_DB))
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        "SELECT id, title, status, skills, idempotency_key, body, assignee "
+        "SELECT id, title, status, skills, idempotency_key, body, assignee, completed_at "
         "FROM tasks WHERE idempotency_key LIKE ? || '%'",
         (platform_id,)
+    ).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+def _board_get_proposal_tasks(platform_id: str) -> list[dict]:
+    """Read proposal tasks for a platform_id (read-only).
+
+    提案任务的 idempotency_key 为空，不会出现在 _board_get_tasks 的结果里，
+    必须按正文里的绑定块单独查。
+    """
+    import sqlite3
+    conn = sqlite3.connect(str(KANBAN_DB))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT id, title, status, body, idempotency_key, created_at, completed_at "
+        "FROM tasks WHERE body LIKE '%proposal_of:%' "
+        "AND body LIKE ?",
+        (f"%platform_id: {platform_id}%",)
     ).fetchall()
     conn.close()
     return [dict(row) for row in rows]
@@ -230,6 +273,28 @@ def _is_terminal_status(status: str) -> bool:
     只有 done/archived 算完成，failed/blocked/triage/ready 都不算。
     """
     return status in ("done", "archived")
+
+
+#: Flow 返回的 createdAt 带纳秒小数，Python fromisoformat 稳定支持 6 位。
+_ISO_FRACTION_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def _flow_time_to_epoch(value: Any) -> Optional[float]:
+    """把 Flow 时间（ISO 8601 或 epoch 数字）转成 epoch 秒；无法解析返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = _ISO_FRACTION_RE.sub(r"\1", text)
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
 
 
 def _wait_for_task_done(platform_id: str, timeout: int = POLL_TIMEOUT) -> list[dict]:
@@ -579,12 +644,18 @@ def s8_block_loop() -> tuple[str, str]:
 
 
 def s9_proposed_subtask() -> tuple[str, str]:
-    """S9: 实例提议子任务 — 提案建成 triage、无 skills；调度器建正式任务并归档。
+    """S9: 实例提议子任务 — 第二步由执行单元提议，调度器建正式任务并归档提案。
 
-    完整流程：建需求 → 等执行 → 执行器提议子任务 → 调度器建正式任务 → 归档提案。
+    完整流程：建需求 → 执行第一步 → 执行器在 result.json 的 subtasks 提出
+    第二步 → 调度器建正式任务（键带 #p、继承需求绑定）→ 归档提案 →
+    正式任务完成 → 交付评论不早于任务完成。
     """
     title = f"{SUITE_PREFIX} S9: 实例提议子任务"
-    desc = "实现一个需要分步骤的功能模块。"
+    desc = (
+        "分两步实现：本次只完成第一步——在 talos-pilot 增加 `GET /config` 接口，"
+        "读取配置文件并返回一个配置项；第二步「配置热加载」本次不做，"
+        "请在 result.json 的 subtasks 中把第二步作为后续子任务提出，写清目标与验收条件。"
+    )
     repo_url = os.environ.get("TALOS_PILOT_REPO", "")
     links = [{"title": "仓库", "url": repo_url}] if repo_url else None
     try:
@@ -592,29 +663,94 @@ def s9_proposed_subtask() -> tuple[str, str]:
         identifier = issue.get("identifier", "")
         if not identifier:
             return UNVERIFIED, "Flow 建需求失败"
-        # Wait for board tasks (may be 1 parent + subtasks)
         tasks = _wait_for_board_tasks(identifier, min_count=1)
         if not tasks:
             return UNVERIFIED, "调度器未建任务"
-        # Wait for all tasks to complete
+
+        # 1. 等父任务到终态（提案在父任务裁决时创建）
         tasks = _wait_for_task_done(identifier)
-        exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
-        if not exec_tasks:
+        keyed = [
+            t for t in tasks
+            if t.get("idempotency_key") and "#0" not in t["idempotency_key"]
+        ]
+        if not keyed:
             return UNVERIFIED, "无执行任务"
-        # Check if subtasks were created (more than 1 task)
-        if len(exec_tasks) > 1:
-            # Subtasks were proposed and created
-            all_done = all(_is_terminal_status(t["status"]) for t in exec_tasks)
-            if all_done:
-                return PASS, f"{len(exec_tasks)} 任务全部完成（含子任务）✓"
-            else:
-                uncompleted = [t["id"] for t in exec_tasks if not _is_terminal_status(t["status"])]
-                return UNVERIFIED, f"子任务未全部完成: {uncompleted}"
-        else:
-            # Only 1 task — may not have proposed subtasks (model-dependent)
-            if _is_terminal_status(exec_tasks[0]["status"]):
-                return PASS, "1 任务完成（模型未提议子任务，但流程正常）✓"
-            return UNVERIFIED, f"任务未完成（status={exec_tasks[0]['status']}）"
+        unfinished = [t["id"] for t in keyed if not _is_terminal_status(t["status"])]
+        if unfinished:
+            return UNVERIFIED, f"带键任务未全部完成: {unfinished}"
+
+        # 2-3. 等提案出现并被调度器归档
+        deadline = time.time() + POLL_TIMEOUT
+        proposals: list[dict] = []
+        while time.time() < deadline:
+            proposals = _board_get_proposal_tasks(identifier)
+            if proposals and all(p["status"] == "archived" for p in proposals):
+                break
+            time.sleep(POLL_INTERVAL)
+        if not proposals:
+            return UNVERIFIED, "执行单元未提议子任务，提案路径未验"
+        not_archived = [p["id"] for p in proposals if p["status"] != "archived"]
+        if not_archived:
+            return FAIL, f"提案未归档（仍在待处理状态）: {not_archived}"
+
+        # 4-5. 正式任务键带 #p，且继承需求绑定
+        tasks = _board_get_tasks(identifier)
+        keyed = [
+            t for t in tasks
+            if t.get("idempotency_key") and "#0" not in t["idempotency_key"]
+        ]
+        formal = [t for t in keyed if "#p" in (t.get("idempotency_key") or "")]
+        if not formal:
+            return FAIL, "提案未转成正式任务"
+        for t in formal:
+            body = t.get("body") or ""
+            if f"platform_id: {identifier}" not in body or "repo:" not in body:
+                return FAIL, f"正式任务未继承需求绑定: {t['id']}"
+
+        # 6. 等正式任务与父任务都到终态
+        _wait_for_task_done(identifier)
+        tasks = _board_get_tasks(identifier)
+        keyed = [
+            t for t in tasks
+            if t.get("idempotency_key") and "#0" not in t["idempotency_key"]
+        ]
+        formal = [t for t in keyed if "#p" in (t.get("idempotency_key") or "")]
+        unfinished = [t["id"] for t in keyed if not _is_terminal_status(t["status"])]
+        if unfinished:
+            return UNVERIFIED, f"正式任务或父任务未完成: {unfinished}"
+
+        # 7. Flow 上恰好一条交付评论
+        _wait_for_flow_comment(identifier, "已交付")
+        delivered = [
+            c for c in _flow_get_comment_items(identifier)
+            if "已交付" in (c.get("body") or "")
+        ]
+        if len(delivered) != 1:
+            return FAIL, f"已交付评论应为 1 条，实际 {len(delivered)} 条"
+
+        # 8. 交付不抢跑：交付时间不早于正式任务各自完成时间（允许 60s 延迟）
+        delivered_epoch = _flow_time_to_epoch(delivered[0].get("createdAt"))
+        if delivered_epoch is None:
+            return UNVERIFIED, "交付评论缺少 createdAt"
+        formal_epochs = []
+        for t in formal:
+            epoch = _flow_time_to_epoch(t.get("completed_at"))
+            if epoch is None:
+                return UNVERIFIED, f"正式任务缺少完成时间: {t['id']}"
+            formal_epochs.append(epoch)
+        if not formal_epochs:
+            return UNVERIFIED, "无正式任务完成时间可比对"
+        latest_completed = max(formal_epochs)
+        if delivered_epoch + 60 < latest_completed:
+            return FAIL, (
+                f"交付评论早于提案任务完成（交付 {int(delivered_epoch)}，"
+                f"最后完成 {int(latest_completed)}）"
+            )
+
+        return PASS, (
+            f"提案 {len(proposals)} 条已归档，正式任务 {len(formal)} 条完成，"
+            f"交付评论晚于最后完成 {int(delivered_epoch - latest_completed)} 秒 ✓"
+        )
     except Exception as e:
         return UNVERIFIED, f"异常: {e}"
 
