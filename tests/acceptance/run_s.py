@@ -64,6 +64,9 @@ FLOW_TEAM = os.environ.get("TALOS_FLOW_TEAM", "XN3RJ")
 FLOW_MCP_URL = os.environ.get("TALOS_FLOW_MCP_URL", "https://aidp.haier.net/mcp")
 FLOW_PROJECT_ID = os.environ.get("TALOS_PILOT_PROJECT_ID", "")
 
+# 验收需求必须带事项类型标签，否则调度器默认拒收路由会跳过（no_type_label）。
+ACC_TYPE_LABEL = os.environ.get("TALOS_ACC_TYPE_LABEL", "IT需求")
+
 # Polling config
 POLL_INTERVAL = 30  # seconds between checks
 POLL_TIMEOUT = 600  # 10 minutes max per item
@@ -78,14 +81,23 @@ class SItem:
     run: Callable[[], tuple[str, str]]  # returns (verdict, detail)
 
 
-def _flow_create_issue(title: str, description: str, attachments: list[dict] = None, links: list[dict] = None) -> dict:
+def _flow_create_issue(title: str, description: str, attachments: list[dict] = None,
+                       links: list[dict] = None,
+                       labels: list[str] | None = None) -> dict:
     """Create a Flow issue via MCP save_issue (fixture — only builds Flow data, doesn't call scheduler).
 
     Uses save_issue without an 'id' field to create a new issue.
     Flow MCP does not have a create_issue tool; save_issue (no id) = new issue.
+
+    验收需求必须带事项类型标签（默认 IT需求，可用 TALOS_ACC_TYPE_LABEL 覆盖），
+    否则调度器按 talos/policy/routing.yaml 的默认拒收路由跳过（no_type_label）。
+    新建成功后立刻写入标签；写标签失败视为建需求失败，抛错而不继续。
     """
     from talos.scheduler.flow import SchedulerFlowClient
     import asyncio, json
+
+    if labels is None:
+        labels = [ACC_TYPE_LABEL]
 
     client = SchedulerFlowClient()
     args = {
@@ -104,13 +116,25 @@ def _flow_create_issue(title: str, description: str, attachments: list[dict] = N
     if result.is_error:
         raise RuntimeError(f"save_issue returned error: {result.content[0].text if result.content else 'no content'}")
     # Parse the result — content[0].text is a JSON string
+    issue: dict = {}
     for item in result.content:
         if hasattr(item, "text"):
             try:
-                return json.loads(item.text)
+                parsed = json.loads(item.text)
             except json.JSONDecodeError:
-                pass
-    return {}
+                continue
+            if isinstance(parsed, dict):
+                issue = parsed
+                break
+    identifier = issue.get("identifier", "")
+    if not identifier:
+        raise RuntimeError(f"save_issue 返回结果没有 identifier: {issue}")
+    # 标签是调度器路由的入口条件，写失败不能静默继续。
+    try:
+        asyncio.run(client.save_issue_labels(identifier, labels))
+    except Exception as e:
+        raise RuntimeError(f"给需求 {identifier} 写类型标签 {labels} 失败: {e}") from e
+    return issue
 
 
 def _flow_get_issue(identifier: str) -> dict:
