@@ -223,13 +223,22 @@ def _wait_for_flow_comment(identifier: str, marker: str, timeout: int = POLL_TIM
     return False
 
 
+def _is_terminal_status(status: str) -> bool:
+    """任务完成终态判定。
+
+    生产语义里任务完成即 done；archived 只出现在更早批次或人工归档。
+    只有 done/archived 算完成，failed/blocked/triage/ready 都不算。
+    """
+    return status in ("done", "archived")
+
+
 def _wait_for_task_done(platform_id: str, timeout: int = POLL_TIMEOUT) -> list[dict]:
-    """Poll until all non-#0 tasks for a platform_id are archived (done)."""
+    """Poll until all non-#0 tasks for a platform_id reach done/archived."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         tasks = _board_get_tasks(platform_id)
         exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
-        if exec_tasks and all(t["status"] == "archived" for t in exec_tasks):
+        if exec_tasks and all(_is_terminal_status(t["status"]) for t in exec_tasks):
             return tasks
         time.sleep(POLL_INTERVAL)
     return _board_get_tasks(platform_id)
@@ -284,7 +293,7 @@ def s1_write_code_requirement() -> tuple[str, str]:
         # v1.4 §10: wait for task completion
         tasks = _wait_for_task_done(identifier)
         exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
-        if not exec_tasks or exec_tasks[0]["status"] != "archived":
+        if not exec_tasks or not _is_terminal_status(exec_tasks[0]["status"]):
             return UNVERIFIED, f"任务未完成（status={exec_tasks[0].get('status') if exec_tasks else 'none'}）"
         # v1.4 §10: check delivered comment has branch link
         has_delivered = _check_flow_comment_contains(identifier, "已交付")
@@ -323,7 +332,7 @@ def s2_write_doc_requirement() -> tuple[str, str]:
         # v1.4 §10: wait for task completion
         tasks = _wait_for_task_done(identifier)
         exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
-        if not exec_tasks or exec_tasks[0]["status"] != "archived":
+        if not exec_tasks or not _is_terminal_status(exec_tasks[0]["status"]):
             return UNVERIFIED, f"任务未完成（status={exec_tasks[0].get('status') if exec_tasks else 'none'}）"
         # v1.4 §10: check delivered comment has attachment name
         has_delivered = _check_flow_comment_contains(identifier, "已交付")
@@ -368,8 +377,8 @@ def s3_cross_type_requirement() -> tuple[str, str]:
         # v1.4 §10: wait for all tasks to complete
         tasks = _wait_for_task_done(identifier)
         exec_tasks = [t for t in tasks if "#0" not in t.get("idempotency_key", "")]
-        if not all(t["status"] == "archived" for t in exec_tasks):
-            uncompleted = [t["id"] for t in exec_tasks if t["status"] != "archived"]
+        if not all(_is_terminal_status(t["status"]) for t in exec_tasks):
+            uncompleted = [t["id"] for t in exec_tasks if not _is_terminal_status(t["status"])]
             return UNVERIFIED, f"任务未全部完成: {uncompleted}"
         # v1.4 §10: check only one delivered comment
         comments = _flow_get_comments(identifier)
@@ -595,15 +604,15 @@ def s9_proposed_subtask() -> tuple[str, str]:
         # Check if subtasks were created (more than 1 task)
         if len(exec_tasks) > 1:
             # Subtasks were proposed and created
-            all_archived = all(t["status"] == "archived" for t in exec_tasks)
-            if all_archived:
+            all_done = all(_is_terminal_status(t["status"]) for t in exec_tasks)
+            if all_done:
                 return PASS, f"{len(exec_tasks)} 任务全部完成（含子任务）✓"
             else:
-                uncompleted = [t["id"] for t in exec_tasks if t["status"] != "archived"]
+                uncompleted = [t["id"] for t in exec_tasks if not _is_terminal_status(t["status"])]
                 return UNVERIFIED, f"子任务未全部完成: {uncompleted}"
         else:
             # Only 1 task — may not have proposed subtasks (model-dependent)
-            if exec_tasks[0]["status"] == "archived":
+            if _is_terminal_status(exec_tasks[0]["status"]):
                 return PASS, "1 任务完成（模型未提议子任务，但流程正常）✓"
             return UNVERIFIED, f"任务未完成（status={exec_tasks[0]['status']}）"
     except Exception as e:
