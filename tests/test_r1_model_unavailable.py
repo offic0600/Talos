@@ -159,7 +159,7 @@ class TestR1ModelUnavailable:
         monkeypatch.setattr(loop, "call_model", mock_call_model)
 
         # Mock validate to always fail
-        def mock_validate(decision, env):
+        def mock_validate(decision, env, clarification=None):
             raise ValidationError("V1", "test failure")
         monkeypatch.setattr(loop, "validate", mock_validate)
 

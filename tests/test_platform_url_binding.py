@@ -78,7 +78,7 @@ class TestPlatformUrlFromFlow:
                            "depends_on": []}],
             }
         monkeypatch.setattr(loop, "call_model", mock_call_model)
-        monkeypatch.setattr(loop, "validate", lambda d, e: None)
+        monkeypatch.setattr(loop, "validate", lambda d, e, clarification=None: None)
         monkeypatch.setattr(loop, "board_has_tasks", lambda prefix: False)
         monkeypatch.setattr(loop, "get_roster", lambda: [{"name": "talos-code-demo"}])
         monkeypatch.setattr(loop, "get_triage_tasks", lambda: [])

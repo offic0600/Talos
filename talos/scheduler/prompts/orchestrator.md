@@ -64,6 +64,25 @@
 
 正文里**不要**写仓库地址、分支名、环境名——这些是绑定参数，放 `bindings` 字段，外壳负责写进任务的规范位置。
 
+**假设清单（`assumptions`）**
+
+- 假设是你替需求方先定下来的事：需求没说、但要做下去必须先有一个取法。每条写成一句可检查的话，例如「接口路径沿用 /health」「不改动现有数据库表结构」。
+- 每个任务写 1–5 条。信息完整时也必须写一条，例如「需求信息完整，无需额外假设」。
+- 不要写「可能需要确认」「视情况而定」这类空话；不要包含任何凭据、令牌、密码或带认证信息的 URL。
+
+**动作类别（`actions`）**
+
+每个任务必须列出它会产生的动作类别，至少一项，允许同一任务报多类。类别只有六种：
+
+- `read`：只读查看
+- `write_repo`：只改声明的仓库
+- `write_requirement`：只在需求下挂附件或留评论
+- `write_data`：写数据或改系统记录
+- `call_external`：调外部系统且有副作用
+- `out_of_scope`：影响范围超出声明仓库
+
+必须报全，**宁可多报、不可少报**；拿不准时按更严重的一类报（`write_data`、`call_external`、`out_of_scope` 比前三类更严重）。
+
 **选组件**
 
 - 对每个任务，从花名册里选声明（`deliverables` 与 `requires`）覆盖该任务目标的那个组件。多个都能做时，选声明范围最贴近的，不选范围最大的（description 里的语言/文件类型不是能力上限，见 §1）。
@@ -91,6 +110,8 @@
       "key": "t1",
       "title": "≤ 60 字，动宾结构",
       "body": "见 §4 的正文结构",
+      "assumptions": ["…"],
+      "actions": ["read"],
       "skill": "花名册里的 name，恰好一个",
       "bindings": {"repo": "…从 requirement.bindings 原样复制…"},
       "depends_on": ["t0"],
@@ -108,9 +129,9 @@
 
 字段规则：
 
-- `decision = plan`：`tasks` 非空，`human_intervention` 为 null。
-- `decision = human`：`tasks` 为空数组，`human_intervention` 非空。
-- `decision = discard`：**只允许**在 `proposed_subtask` 事件下使用，表示提案不需要做（已被其它任务覆盖、或与需求无关）；`reason` 必须说明依据。`tasks` 为空，`human_intervention` 为 null。
+- `decision = plan`：`tasks` 非空，`human_intervention` 为 null；每个任务必须同时给出非空的 `assumptions`（1–5 条可检查的一句话）与 `actions`（至少一项，取自六类动作闭集）。
+- `decision = human`：`tasks` 为空数组，`human_intervention` 非空；不需要 `assumptions` 与 `actions`。
+- `decision = discard`：**只允许**在 `proposed_subtask` 事件下使用，表示提案不需要做（已被其它任务覆盖、或与需求无关）；`reason` 必须说明依据。`tasks` 为空，`human_intervention` 为 null；不需要 `assumptions` 与 `actions`。
 - `blocked_task` 事件下 `decision` 只能是 `human`。
 - `key` 在本次输出内唯一；`depends_on` 只引用本次输出里的 key，不得成环。
 - `skill` 必须是花名册里的 name。
@@ -137,6 +158,8 @@
       "key": "t1",
       "title": "实现 /health 接口",
       "body": "## 目标\n在 talos-pilot 中增加 GET /health 接口，返回服务存活状态。\n\n## 验收条件\n- GET /health 返回 200 与 JSON 体 {\"status\": \"ok\"}\n- 现有测试全部通过，新增接口有测试覆盖\n\n## 上下文\n需求说明见平台 REQ-1234；无额外约束。\n\n## 来源\n平台需求 REQ-1234",
+      "assumptions": ["接口路径使用 /health，返回体字段为 status", "不新增依赖，沿用现有 Web 框架"],
+      "actions": ["write_repo"],
       "skill": "talos-code-demo",
       "bindings": {"repo": "https://hgit.haier.net/S05190/talos-pilot.git"},
       "depends_on": [],
@@ -147,6 +170,8 @@
       "key": "t2",
       "title": "编写 /health 接口说明",
       "body": "## 目标\n为 /health 接口写一页接口说明（路径、方法、返回体、示例）。\n\n## 验收条件\n- 说明文档覆盖路径、方法、返回体与一个调用示例\n- 与 t1 实现的实际返回一致\n\n## 上下文\n以上游任务交付的实现为准。\n\n## 来源\n平台需求 REQ-1234",
+      "assumptions": ["接口说明作为平台附件提交，不改仓库中的文档目录"],
+      "actions": ["write_requirement"],
       "skill": "talos-doc-demo",
       "bindings": {},
       "depends_on": ["t1"],

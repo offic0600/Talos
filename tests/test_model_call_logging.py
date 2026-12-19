@@ -97,7 +97,7 @@ class TestModelCallLogging:
         # Mock validate to fail on first, pass on second
         from talos.scheduler.validate import ValidationError
         validate_count = [0]
-        def fake_validate(decision, env):
+        def fake_validate(decision, env, clarification=None):
             validate_count[0] += 1
             if validate_count[0] == 1:
                 raise ValidationError("V1", "test failure")

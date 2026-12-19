@@ -11,6 +11,8 @@
 """
 
 from talos.policy.delivery_loader import (
+    ActionClass,
+    ClarificationRules,
     DeliveryFramework,
     DeliveryFrameworkError,
     Step,
@@ -20,6 +22,8 @@ from talos.policy.delivery_loader import (
 from talos.policy.loader import Policy, PolicyError, RouteDecision, load_policy
 
 __all__ = [
+    "ActionClass",
+    "ClarificationRules",
     "DeliveryFramework",
     "DeliveryFrameworkError",
     "Policy",

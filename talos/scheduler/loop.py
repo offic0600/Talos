@@ -37,6 +37,7 @@ from talos.scheduler.board import (
     get_placeholder_task,
     get_roster,
     get_task,
+    get_task_comments,
     get_triage_tasks,
     is_block_loop,
     is_proposal,
@@ -255,6 +256,7 @@ def plan_requirement(
 ) -> str:
     """Plan one requirement (设计 §3.2). Returns 'plan' | 'human'."""
     identifier = requirement.get("identifier", "")
+    clarification = delivery_fw.clarification if delivery_fw is not None else None
 
     # list_issues doesn't return 'url'; fetch full issue to get platform_url.
     # R19 (v1.4 §3.2): only take 'url' from get_issue, don't replace attachments
@@ -316,7 +318,7 @@ def plan_requirement(
 
     # Validate
     try:
-        validate(decision, env)
+        validate(decision, env, clarification)
     except ValidationError as e:
         log_event("rejected", platform_id=identifier, rule=e.rule, detail=e.detail)
         # Retry once with failure feedback
@@ -334,7 +336,7 @@ def plan_requirement(
         _clear_model_failure()
 
         try:
-            validate(decision, env)
+            validate(decision, env, clarification)
         except ValidationError as e2:
             log_event("rejected", platform_id=identifier, rule=e2.rule, detail=e2.detail, retry=True)
             placeholder_id = _create_placeholder(client, identifier, requirement,
@@ -350,6 +352,29 @@ def plan_requirement(
 
     # Execute decision
     if decision.get("decision") == "plan":
+        if clarification is None:
+            log_event("clarification_rules_missing", platform_id=identifier)
+            summary = "交付主框架未加载，缺少澄清分级规则，系统没有直接开工"
+            needed = "请检查交付主框架配置后再试"
+            placeholder_id = _create_placeholder(client, identifier, requirement,
+                                category="clarification_rules_missing",
+                                summary=summary, needed=needed)
+            writeback_needs_human(client, identifier, placeholder_id,
+                                  summary, needed)
+            return "human"
+
+        stop_ids = _stop_action_ids(decision, clarification)
+        if stop_ids:
+            summary, needed = _clarification_stop_text(clarification, stop_ids)
+            log_event("clarification_stop", platform_id=identifier,
+                      actions=stop_ids)
+            placeholder_id = _create_placeholder(client, identifier, requirement,
+                                category="clarification_stop",
+                                summary=summary, needed=needed)
+            writeback_needs_human(client, identifier, placeholder_id,
+                                  summary, needed)
+            return "human"
+
         tasks = _create_tasks(client, identifier, requirement, decision, bindings)
         writeback_planned(client, identifier, tasks[0]["task_id"] if tasks else "",
                           tasks, decision.get("reason", ""))
@@ -629,6 +654,7 @@ def handle_proposal(
     """Handle an instance-proposed subtask (§3.7)."""
     task_id = task["id"]
     body = task.get("body", "")
+    clarification = delivery_fw.clarification if delivery_fw is not None else None
     own_bindings = parse_binding_block(body)
     proposal_of = own_bindings.get("proposal_of") or _extract_field_from_body(
         body, "proposal_of")
@@ -704,7 +730,7 @@ def handle_proposal(
     _clear_model_failure()
 
     try:
-        validate(decision, env)
+        validate(decision, env, clarification)
     except ValidationError as e:
         log_event("rejected", platform_id=platform_id, rule=e.rule, detail=e.detail)
         # Retry once
@@ -716,7 +742,7 @@ def handle_proposal(
             return
         _clear_model_failure()
         try:
-            validate(decision, env)
+            validate(decision, env, clarification)
         except ValidationError as e2:
             # Two failures → archive proposal, write fallback
             # v1.2 §3.7: do NOT create #0 placeholder; write back on parent task
@@ -731,6 +757,25 @@ def handle_proposal(
 
     d = decision.get("decision")
     if d == "plan":
+        if clarification is None:
+            log_event("clarification_rules_missing", platform_id=platform_id)
+            summary = "交付主框架未加载，缺少澄清分级规则，系统没有直接开工"
+            needed = "请检查交付主框架配置后再试"
+            _archive_task(task_id)
+            writeback_needs_human(client, platform_id, task_id,
+                                  summary, needed, key=task_id)
+            return
+
+        stop_ids = _stop_action_ids(decision, clarification)
+        if stop_ids:
+            summary, needed = _clarification_stop_text(clarification, stop_ids)
+            log_event("clarification_stop", platform_id=platform_id,
+                      actions=stop_ids)
+            _archive_task(task_id)
+            writeback_needs_human(client, platform_id, task_id,
+                                  summary, needed, key=task_id)
+            return
+
         # Create formal task, archive proposal
         # v1.3 R12: idempotency_key = <pid>#p<proposal_task_id>
         _create_tasks(client, platform_id, {"identifier": platform_id}, decision,
@@ -783,6 +828,27 @@ def _get_conn():
     conn = sqlite3.connect(str(KANBAN_DB))
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _stop_action_ids(decision: dict, clarification) -> list[str]:
+    """本次决策命中的 stop 动作类，按配置顺序返回（跨任务取并集）。"""
+    if clarification is None:
+        return []
+    used: set[str] = set()
+    for task in decision.get("tasks", []) or []:
+        actions = task.get("actions") or []
+        if isinstance(actions, list):
+            used.update(a for a in actions if isinstance(a, str))
+    return [action.id for action in clarification.actions.values()
+            if action.id in used and action.verdict == "stop"]
+
+
+def _clarification_stop_text(clarification, stop_ids: list[str]) -> tuple[str, str]:
+    """把命中的 stop 动作翻译成平台上的业务语言。"""
+    labels = clarification.stop_labels(stop_ids)
+    summary = f"该需求会{'、'.join(labels)}，系统没有直接开工"
+    needed = "请确认是否允许这些动作，或把需求收窄到可自动执行的部分"
+    return summary, needed
 
 
 def _create_tasks(
@@ -854,9 +920,26 @@ def _create_tasks(
                 "task_id": task_id,
                 "title": task.get("title", ""),
                 "key": key,
+                "assumptions": task.get("assumptions") or [],
             })
     finally:
         conn.close()
+
+    # 每个任务恰好一条开工前假设评论；连接已关闭，读写在独立连接上。
+    for item in tasks_out:
+        assumptions = item.get("assumptions") or []
+        if not assumptions:
+            continue
+        marker = "[调度器] 开工前假设（可否决）"
+        if any(comment.startswith(marker)
+               for comment in get_task_comments(item["task_id"])):
+            continue
+        lines = [marker]
+        lines.extend(f"- {assumption}" for assumption in assumptions)
+        lines.append("若这些假设与实际不符，请在本任务下指出「否决」及原因。")
+        _comment_task(item["task_id"], "\n".join(lines))
+        log_event("assumption_posted", platform_id=platform_id,
+                  task_id=item["task_id"], count=len(assumptions))
 
     return tasks_out
 

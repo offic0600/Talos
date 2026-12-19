@@ -38,9 +38,21 @@ VARIANT_STEPS = frozenset({"clarification", "planning", "typed_validation"})
 ISSUE_TYPES = frozenset({"it_requirement", "dev_task", "test_task", "defect"})
 MACHINE_RULE_KEYS = frozenset(
     {"retry_max", "rejection_replan_max", "stagnation_check_seconds"})
+CLARIFICATION_KEYS = frozenset({"assumption_max", "action_classes"})
+ACTION_CLASS_KEYS = frozenset({"label", "verdict"})
+ACTION_IDS = frozenset({
+    "read",
+    "write_repo",
+    "write_requirement",
+    "write_data",
+    "call_external",
+    "out_of_scope",
+})
+VERDICTS = frozenset({"proceed", "stop"})
 
 TOP_LEVEL_KEYS = frozenset(
-    {"version", "steps", "event_steps", "type_variants", "machine_rules"})
+    {"version", "steps", "event_steps", "type_variants", "machine_rules",
+     "clarification"})
 STEP_KEYS = frozenset(
     {"id", "name", "role", "entry", "output", "exit", "stagnation"})
 STAGNATION_KEYS = frozenset({"max_seconds", "on_timeout"})
@@ -69,12 +81,47 @@ class Step:
 
 
 @dataclass(frozen=True)
+class ActionClass:
+    id: str
+    label: str
+    verdict: str
+
+
+@dataclass(frozen=True)
+class ClarificationRules:
+    assumption_max: int
+    #: 按配置文件顺序保留的动作类。
+    actions: dict[str, ActionClass]
+
+    @property
+    def action_ids(self) -> frozenset[str]:
+        """闭集内的全部动作类 id。"""
+        return frozenset(self.actions)
+
+    def stop_labels(self, actions) -> list[str]:
+        """返回给定动作中命中 stop 的中文标签，去重且按配置顺序。"""
+        wanted = set(actions)
+        labels: list[str] = []
+        for action in self.actions.values():
+            if action.id in wanted and action.verdict == "stop":
+                if action.label not in labels:
+                    labels.append(action.label)
+        return labels
+
+    def unknown(self, actions) -> list[str]:
+        """返回不在闭集里的动作项（按输入顺序）。"""
+        return [item for item in actions
+                if not isinstance(item, str) or item not in self.actions]
+
+
+@dataclass(frozen=True)
 class DeliveryFramework:
     version: int
     steps: tuple[Step, ...]
     event_steps: dict[str, str]
     type_variants: dict[str, dict[str, dict[str, str]]]
     machine_rules: dict[str, int]
+    clarification: ClarificationRules
 
     def step(self, step_id: str) -> Step:
         """按 id 取步骤；未知 id 抛 DeliveryFrameworkError。"""
@@ -278,6 +325,67 @@ def _parse_machine_rules(raw: Any) -> dict[str, int]:
     return dict(data)
 
 
+def _parse_clarification(raw: Any) -> ClarificationRules:
+    data = _require_mapping(raw, "clarification")
+    unknown = set(data) - CLARIFICATION_KEYS
+    if unknown:
+        raise DeliveryFrameworkError(
+            f"clarification 存在未知键: {sorted(unknown)}")
+    missing = CLARIFICATION_KEYS - set(data)
+    if missing:
+        raise DeliveryFrameworkError(
+            f"clarification 缺少必填键: {sorted(missing)}")
+
+    assumption_max = data["assumption_max"]
+    if not (_is_int(assumption_max) and assumption_max > 0):
+        raise DeliveryFrameworkError(
+            f"clarification.assumption_max 必须是正整数，当前: {assumption_max!r}")
+
+    raw_actions = _require_mapping(
+        data["action_classes"], "clarification.action_classes")
+    unknown_ids = set(raw_actions) - ACTION_IDS
+    if unknown_ids:
+        raise DeliveryFrameworkError(
+            f"clarification.action_classes 存在未知动作类: {sorted(unknown_ids)}")
+    missing_ids = ACTION_IDS - set(raw_actions)
+    if missing_ids:
+        raise DeliveryFrameworkError(
+            f"clarification.action_classes 缺少动作类: {sorted(missing_ids)}")
+
+    actions: dict[str, ActionClass] = {}
+    for action_id, spec in raw_actions.items():
+        where = f"clarification.action_classes.{action_id}"
+        spec_data = _require_mapping(spec, where)
+        spec_unknown = set(spec_data) - ACTION_CLASS_KEYS
+        if spec_unknown:
+            raise DeliveryFrameworkError(
+                f"{where} 存在未知键: {sorted(spec_unknown)}")
+        spec_missing = ACTION_CLASS_KEYS - set(spec_data)
+        if spec_missing:
+            raise DeliveryFrameworkError(
+                f"{where} 缺少必填键: {sorted(spec_missing)}")
+        if not _non_empty_str(spec_data["label"]):
+            raise DeliveryFrameworkError(f"{where}.label 必须是非空字符串")
+        verdict = spec_data["verdict"]
+        if verdict not in VERDICTS:
+            raise DeliveryFrameworkError(
+                f"{where}.verdict 非法: {verdict!r}（允许: {sorted(VERDICTS)}）")
+        actions[action_id] = ActionClass(
+            id=action_id,
+            label=spec_data["label"],
+            verdict=verdict,
+        )
+
+    verdicts = {action.verdict for action in actions.values()}
+    missing_verdicts = VERDICTS - verdicts
+    if missing_verdicts:
+        raise DeliveryFrameworkError(
+            f"clarification.action_classes 的 verdict 必须同时包含 "
+            f"proceed 与 stop，缺少: {sorted(missing_verdicts)}")
+
+    return ClarificationRules(assumption_max=assumption_max, actions=actions)
+
+
 def load_delivery_framework(path: Optional[Path] = None) -> DeliveryFramework:
     """加载并严格校验交付主框架。任何不合法之处抛 DeliveryFrameworkError。"""
     p = Path(path) if path is not None else DEFAULT_DELIVERY_PATH
@@ -307,6 +415,7 @@ def load_delivery_framework(path: Optional[Path] = None) -> DeliveryFramework:
     event_steps = _parse_event_steps(data["event_steps"], step_ids)
     type_variants = _parse_type_variants(data["type_variants"])
     machine_rules = _parse_machine_rules(data["machine_rules"])
+    clarification = _parse_clarification(data["clarification"])
 
     return DeliveryFramework(
         version=data["version"],
@@ -314,4 +423,5 @@ def load_delivery_framework(path: Optional[Path] = None) -> DeliveryFramework:
         event_steps=event_steps,
         type_variants=type_variants,
         machine_rules=machine_rules,
+        clarification=clarification,
     )

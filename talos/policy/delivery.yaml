@@ -147,3 +147,27 @@ machine_rules:
   retry_max: 2
   rejection_replan_max: 2
   stagnation_check_seconds: 300
+
+# 澄清阶段的预答—否决策略：规划模型把假设写出来，程序按动作类别分级。
+# 六个动作类 id 是闭集；verdict 只能是 proceed 或 stop。
+clarification:
+  assumption_max: 5
+  action_classes:
+    read:
+      label: 只读查看
+      verdict: proceed
+    write_repo:
+      label: 只改声明的仓库
+      verdict: proceed
+    write_requirement:
+      label: 只在需求下挂附件或留评论
+      verdict: proceed
+    write_data:
+      label: 写数据或改系统记录
+      verdict: stop
+    call_external:
+      label: 调外部系统且有副作用
+      verdict: stop
+    out_of_scope:
+      label: 影响范围超出声明仓库
+      verdict: stop

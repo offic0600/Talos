@@ -349,7 +349,7 @@ class TestS7FallbackFlowComments:
             }
         monkeypatch.setattr(loop, "call_model", mock_call_model)
         # Mock validate to always fail
-        def mock_validate(decision, env):
+        def mock_validate(decision, env, clarification=None):
             raise ValidationError(rule="V3", detail="plan decision must have at least one task")
         monkeypatch.setattr(loop, "validate", mock_validate)
         monkeypatch.setattr(loop, "board_has_tasks", lambda prefix: False)

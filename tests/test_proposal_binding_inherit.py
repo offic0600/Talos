@@ -50,6 +50,8 @@ def _decision():
             {
                 "title": "实现后续步骤",
                 "body": "实现后续步骤\n\n## 验收条件\n- 功能实现",
+                "assumptions": ["需求信息完整，无需额外假设"],
+                "actions": ["write_repo"],
                 "skill": "talos-code-demo",
                 "key": "t1",
             }
@@ -109,10 +111,12 @@ class TestProposalInheritsBindings:
         loop = _patch_loop(monkeypatch, events, model_calls)
 
         from talos.scheduler import board
+        from talos.policy import load_delivery_framework
 
         task = board.get_task("t_prop")
         loop.handle_proposal(client=None, task=task,
-                             roster=[{"name": "talos-code-demo"}])
+                             roster=[{"name": "talos-code-demo"}],
+                             delivery_fw=load_delivery_framework())
 
         assert len(model_calls) == 1, "父任务有需求编号时应调模型"
         env_bindings = model_calls[0]["requirement"]["bindings"]

@@ -1,9 +1,10 @@
-"""Decision validation V1–V10 (提示词 v1 §4, 设计 §4).
+"""Decision validation V1–V12 (提示词 v1 §4, 设计 §4).
 
 Each rule is a fail-closed check. If any rule fails, the entire decision
 is rejected and the requirement is routed to human intervention.
 
 V11 (idempotency) is replaced by I17 (board_has_tasks check before model call).
+V11/V12 cover clarification: per-task assumptions and action classes.
 """
 from __future__ import annotations
 
@@ -36,12 +37,14 @@ class ValidationError(Exception):
         super().__init__(f"{rule}: {detail}" if detail else rule)
 
 
-def validate(decision: dict, envelope: dict) -> None:
-    """Run all V1–V10 checks. Raises ValidationError on first failure.
+def validate(decision: dict, envelope: dict, clarification=None) -> None:
+    """Run all V1–V12 checks. Raises ValidationError on first failure.
 
     Args:
         decision: The parsed JSON from the LLM.
         envelope: The input envelope that was sent to the LLM.
+        clarification: ClarificationRules; when None, V11/V12 are skipped
+            (kept for older tests that only exercise V1–V10).
     """
     V1_is_valid_json_schema(decision, envelope)
     V2_decision_event_consistency(decision, envelope)
@@ -53,6 +56,9 @@ def validate(decision: dict, envelope: dict) -> None:
     V8_body_has_acceptance(decision)
     V9_no_credentials(decision)
     V10_task_count_limit(decision)
+    if clarification is not None:
+        V11_assumptions_present(decision, clarification)
+        V12_actions_valid(decision, clarification)
 
 
 def V1_is_valid_json_schema(decision: dict, envelope: dict) -> None:
@@ -222,3 +228,45 @@ def V10_task_count_limit(decision: dict) -> None:
     tasks = decision.get("tasks", [])
     if len(tasks) > MAX_TASKS_PER_DECISION:
         raise ValidationError("V10", f"tasks={len(tasks)}，超过上限 {MAX_TASKS_PER_DECISION}")
+
+
+def V11_assumptions_present(decision: dict, clarification) -> None:
+    """V11: plan → every task has 1..assumption_max non-empty assumptions."""
+    if decision.get("decision") != "plan":
+        return
+    limit = clarification.assumption_max
+    for i, task in enumerate(decision.get("tasks", [])):
+        assumptions = task.get("assumptions")
+        if not isinstance(assumptions, list) or not assumptions:
+            raise ValidationError(
+                "V11", f"task[{i}] 的 assumptions 必须是非空列表")
+        if len(assumptions) > limit:
+            raise ValidationError(
+                "V11",
+                f"task[{i}] 的 assumptions 有 {len(assumptions)} 条，超过上限 {limit}")
+        for j, item in enumerate(assumptions):
+            if not isinstance(item, str) or not item.strip():
+                raise ValidationError(
+                    "V11", f"task[{i}].assumptions[{j}] 必须是去空白后非空的字符串")
+
+
+def V12_actions_valid(decision: dict, clarification) -> None:
+    """V12: plan → every task has non-empty, unique, closed-set action ids."""
+    if decision.get("decision") != "plan":
+        return
+    for i, task in enumerate(decision.get("tasks", [])):
+        actions = task.get("actions")
+        if not isinstance(actions, list) or not actions:
+            raise ValidationError(
+                "V12", f"task[{i}] 的 actions 必须是非空列表")
+        seen: set[str] = set()
+        for j, action in enumerate(actions):
+            if not isinstance(action, str) or action not in clarification.action_ids:
+                raise ValidationError(
+                    "V12",
+                    f"task[{i}].actions[{j}]={action!r} 不在动作类闭集"
+                    f" {sorted(clarification.action_ids)}")
+            if action in seen:
+                raise ValidationError(
+                    "V12", f"task[{i}].actions[{j}]={action!r} 重复")
+            seen.add(action)

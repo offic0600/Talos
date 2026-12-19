@@ -109,6 +109,9 @@ class FakeFlowClient:
 
 def _plan_decision(identifier, tasks_spec):
     """Build a fixed model decision: plan."""
+    for task in tasks_spec:
+        task.setdefault("assumptions", ["需求信息完整，无需额外假设"])
+        task.setdefault("actions", ["write_repo"])
     return {
         "schema": 1,
         "event": "new_requirement",

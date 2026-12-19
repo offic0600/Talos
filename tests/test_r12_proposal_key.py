@@ -85,6 +85,8 @@ class TestR12ProposalKey:
                 "decision": "plan", "reason": "test",
                 "tasks": [{"title": "实现子任务",
                            "body": "test subtask\n\n## 验收条件\n- 功能实现",
+                           "assumptions": ["需求信息完整，无需额外假设"],
+                           "actions": ["write_repo"],
                            "skill": "talos-code-demo", "key": "t1"}],
             }
 
@@ -161,6 +163,8 @@ class TestR12ProposalKey:
                 "decision": "plan", "reason": "test",
                 "tasks": [{"title": "实现子任务",
                            "body": "test subtask\n\n## 验收条件\n- 功能实现",
+                           "assumptions": ["需求信息完整，无需额外假设"],
+                           "actions": ["write_repo"],
                            "skill": "talos-code-demo", "key": "t1"}],
             }
 

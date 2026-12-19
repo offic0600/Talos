@@ -77,6 +77,36 @@ def test_unknown_event_returns_none(fw):
     assert fw.inject_for_event("unknown_event") is None
 
 
+# ── 澄清规则 ──────────────────────────────────────────────────────────────
+
+def test_clarification_defaults(fw):
+    rules = fw.clarification
+    assert rules.assumption_max == 5
+    assert list(rules.actions) == [
+        "read", "write_repo", "write_requirement",
+        "write_data", "call_external", "out_of_scope",
+    ]
+    assert rules.action_ids == {
+        "read", "write_repo", "write_requirement",
+        "write_data", "call_external", "out_of_scope",
+    }
+    assert rules.actions["read"].label == "只读查看"
+    assert rules.actions["read"].verdict == "proceed"
+    assert rules.actions["write_data"].verdict == "stop"
+
+
+def test_clarification_stop_labels_config_order(fw):
+    rules = fw.clarification
+    assert rules.stop_labels(["read", "out_of_scope", "write_data"]) == [
+        "写数据或改系统记录", "影响范围超出声明仓库"]
+    assert rules.stop_labels(["read", "write_repo"]) == []
+
+
+def test_clarification_unknown_actions(fw):
+    assert fw.clarification.unknown(["read", "delete_all"]) == ["delete_all"]
+    assert fw.clarification.unknown(["read"]) == []
+
+
 # ── 注入 ──────────────────────────────────────────────────────────────────
 
 def test_inject_returns_exactly_one_step(fw):
@@ -252,3 +282,79 @@ def test_rejects_non_positive_check_interval(tmp_path, raw):
 def test_rejects_missing_file(tmp_path):
     with pytest.raises(DeliveryFrameworkError):
         load_delivery_framework(tmp_path / "nope.yaml")
+
+
+# ── 澄清规则：坏文件逐条拒绝 ──────────────────────────────────────────────
+
+def test_rejects_missing_clarification(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    del data["clarification"]
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_unknown_clarification_key(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    data["clarification"]["extra"] = 1
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_unknown_action_class(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    data["clarification"]["action_classes"]["delete_all"] = {
+        "label": "删除一切", "verdict": "stop"}
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_missing_action_class(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    del data["clarification"]["action_classes"]["read"]
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_unknown_action_class_key(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    data["clarification"]["action_classes"]["read"]["extra"] = "x"
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_bad_action_verdict(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    data["clarification"]["action_classes"]["read"]["verdict"] = "maybe"
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_empty_action_label(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    data["clarification"]["action_classes"]["read"]["label"] = "  "
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_non_positive_assumption_max(tmp_path, raw):
+    for value in (0, -1):
+        data = copy.deepcopy(raw)
+        data["clarification"]["assumption_max"] = value
+        with pytest.raises(DeliveryFrameworkError):
+            load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_only_proceed_verdict(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    for spec in data["clarification"]["action_classes"].values():
+        spec["verdict"] = "proceed"
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
+
+
+def test_rejects_only_stop_verdict(tmp_path, raw):
+    data = copy.deepcopy(raw)
+    for spec in data["clarification"]["action_classes"].values():
+        spec["verdict"] = "stop"
+    with pytest.raises(DeliveryFrameworkError):
+        load_delivery_framework(_write(tmp_path, data))
