@@ -69,7 +69,7 @@ class TestSingleReqErrorIsolation:
         # This tests that the tick loop catches the exception and continues
         plan_count = [0]
         original_plan = loop.plan_requirement
-        def mock_plan_requirement(client, req, roster):
+        def mock_plan_requirement(client, req, roster, **_kwargs):
             plan_count[0] += 1
             identifier = req.get("identifier", "")
             if plan_count[0] == 1:

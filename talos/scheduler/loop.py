@@ -59,6 +59,9 @@ _FINISHED_STATE_NAMES = frozenset({"已完成", "已取消", "Duplicate"})
 #: 提案转正式任务时继承/合并的绑定字段（顺序固定）。
 _PROPOSAL_BINDING_FIELDS = ("platform_id", "platform_url", "repo", "tenant")
 
+#: 交付主框架加载成功只记一次日志（每轮 tick 都会加载）。
+_delivery_framework_logged = False
+
 
 def _is_finished_issue(issue: dict) -> bool:
     """判断事项是否处于已完成/已取消状态。
@@ -129,6 +132,20 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
         log_event("policy_unavailable", msg=f"routing policy load failed: {e}")
         policy = None
 
+    # 交付主框架与路由策略并列加载：失败只记录，本轮照常运行。
+    global _delivery_framework_logged
+    try:
+        from talos.policy import load_delivery_framework
+        delivery_fw = load_delivery_framework()
+        if not _delivery_framework_logged:
+            log_event("delivery_framework_loaded",
+                      version=delivery_fw.version, steps=len(delivery_fw.steps))
+            _delivery_framework_logged = True
+    except Exception as e:
+        log_event("delivery_unavailable",
+                  msg=f"delivery framework load failed: {e}")
+        delivery_fw = None
+
     for req in reqs:
         identifier = req.get("identifier", "")
         if not identifier:
@@ -176,7 +193,9 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
 
         # R7: single requirement error doesn't break the whole tick
         try:
-            result = plan_requirement(client, req, roster)
+            result = plan_requirement(client, req, roster,
+                                      issue_type=decision.route,
+                                      delivery_fw=delivery_fw)
             if result == "plan":
                 planned += 1
             elif result == "human":
@@ -190,7 +209,7 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
             if is_block_loop(task):
                 handle_blocked(client, task, roster)
             elif is_proposal(task):
-                handle_proposal(client, task, roster)
+                handle_proposal(client, task, roster, delivery_fw=delivery_fw)
         except Exception as e:
             log_event("error", msg=f"triage task {task.get('id', '?')} failed: {e}")
 
@@ -231,6 +250,8 @@ def plan_requirement(
     client: SchedulerFlowClient,
     requirement: dict,
     roster: list[dict],
+    issue_type: str = "",
+    delivery_fw: Any = None,
 ) -> str:
     """Plan one requirement (设计 §3.2). Returns 'plan' | 'human'."""
     identifier = requirement.get("identifier", "")
@@ -245,12 +266,15 @@ def plan_requirement(
     bindings = extract_bindings(requirement, FLOW_TEAM)
     existing = get_existing_tasks(identifier)
 
+    delivery = (delivery_fw.inject_for_event("new_requirement", issue_type)
+                if delivery_fw else None)
     env = build_envelope(
         event="new_requirement",
         requirement=requirement,
         bindings=bindings,
         roster=roster,
         existing_tasks=existing,
+        delivery=delivery,
     )
 
     # Call model
@@ -600,6 +624,7 @@ def handle_proposal(
     client: SchedulerFlowClient,
     task: dict,
     roster: list[dict],
+    delivery_fw: Any = None,
 ) -> None:
     """Handle an instance-proposed subtask (§3.7)."""
     task_id = task["id"]
@@ -634,6 +659,8 @@ def handle_proposal(
         bindings=bindings,
         roster=roster,
         existing_tasks=get_existing_tasks(platform_id),
+        delivery=(delivery_fw.inject_for_event("proposed_subtask")
+                  if delivery_fw else None),
         proposal={
             "from_task_id": proposal_of or task_id,
             "title": task.get("title", ""),

@@ -19,6 +19,7 @@ def build_envelope(
     existing_tasks: list[dict],
     blocked: Optional[dict] = None,
     proposal: Optional[dict] = None,
+    delivery: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Build the input envelope for the LLM (提示词 v1 §2).
 
@@ -56,6 +57,8 @@ def build_envelope(
         envelope["blocked"] = blocked
     if proposal:
         envelope["proposal"] = proposal
+    if delivery:
+        envelope["delivery"] = delivery
 
     return envelope
 

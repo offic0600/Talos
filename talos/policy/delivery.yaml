@@ -1,0 +1,149 @@
+# Talos 交付主框架 v1
+# 部署资产，和 routing.yaml 同级。修改本文件即修改交付方法，无需改代码；
+# 但必须通过 delivery_loader 的严格校验。
+#
+# 消费方式：调度器只把“当前步骤的五要素 + 该事项类型的变体”放进规划输入；
+# 整份框架不进入提示词。程序性规则（重试上限、停滞检查间隔）由执行侧读
+# machine_rules，不靠模型领会。
+
+version: 1
+
+# 九步主线。每一步必须有五要素：入口、角色、产出、出口、停滞策略。
+steps:
+  - id: intake
+    name: 提单
+    role: human
+    entry: 平台上出现带事项类型标签的事项
+    output: 写清目标与可检查验收条件的事项
+    exit: 事项进入调度器扫描范围
+    stagnation:
+      max_seconds: 259200
+      on_timeout: remind_human
+
+  - id: admission
+    name: 准入
+    role: scheduler
+    entry: 事项出现在本轮扫描结果中
+    output: 受理或跳过的决定
+    exit: 决定写入运行日志；不受理时事项不再进入后续步骤
+    stagnation:
+      max_seconds: 300
+      on_timeout: alert
+
+  - id: clarification
+    name: 澄清
+    role: planner
+    entry: 事项已受理
+    output: 假设清单；高风险假设转人
+    exit: 假设已回写平台，或已转人
+    stagnation:
+      max_seconds: 86400
+      on_timeout: remind_human
+
+  - id: planning
+    name: 规划
+    role: planner
+    entry: 澄清已完成，或假设属于可先行执行的低风险项
+    output: 工单：任务、技能、依赖、绑定、产物声明
+    exit: 工单通过外壳校验并落入看板
+    stagnation:
+      max_seconds: 300
+      on_timeout: retry_then_human
+
+  - id: execution
+    name: 执行
+    role: worker
+    entry: 任务已派发到容器
+    output: 分支、文档、测试等交付物与结果文件
+    exit: 交付物齐备且结果可收集
+    stagnation:
+      max_seconds: 1800
+      on_timeout: retry_then_human
+
+  - id: typed_validation
+    name: 类型化验证
+    role: executor
+    entry: 执行结果已收集
+    output: 按事项类型产生的外部证据
+    exit: 证据齐全且可复核
+    stagnation:
+      max_seconds: 1200
+      on_timeout: fail_validation
+
+  - id: adjudication
+    name: 裁决
+    role: executor
+    entry: 类型化验证完成
+    output: 通过或退回的判定
+    exit: 判定写入看板
+    stagnation:
+      max_seconds: 120
+      on_timeout: retry_then_human
+
+  - id: delivery_writeback
+    name: 交付回写
+    role: scheduler
+    entry: 该需求全部任务均已通过裁决
+    output: 一条交付评论；状态转待验收
+    exit: 回写成功
+    stagnation:
+      max_seconds: 300
+      on_timeout: alert
+
+  - id: human_acceptance
+    name: 人工验收
+    role: human
+    entry: 交付评论已回写
+    output: 完成或退回的决定
+    exit: 需求关闭；或退回信号被系统读到
+    stagnation:
+      max_seconds: 259200
+      on_timeout: remind_human
+
+# 事件 → 当前步骤。第一阶段只有 new_requirement 真正注入；
+# 澄清目前由同一次规划调用承担，第二阶段拆成独立调用后改注入 clarification。
+event_steps:
+  new_requirement: planning
+  blocked_task: adjudication
+  proposed_subtask: planning
+
+# 类型变体只挂在中段的三个步骤上，不另写一套流程。
+type_variants:
+  it_requirement:
+    clarification:
+      guidance: IT需求按父事项处理：先确认整体目标与验收条件，子任务细节留给规划。
+      hard_stop: 涉及删除数据、权限变更、写入外部系统，或影响范围超出声明仓库时转人。
+    planning:
+      guidance: 首版只拆一个任务；需要多任务时由执行实例在运行中提议，不在首版强行拆分。
+    typed_validation:
+      guidance: 按子任务类型验证；父事项本身不单独验证。
+  dev_task:
+    clarification:
+      guidance: 可先行按假设开工；假设限于实现方式与文件范围。
+      hard_stop: 假设会改动声明仓库以外的代码或调用外部写接口时转人。
+    planning:
+      guidance: 选择一个覆盖交付物的代码技能；产物以分支与流水线为准。
+    typed_validation:
+      guidance: 以远端分支和流水线结果为证据；本地自述不算。
+  test_task:
+    clarification:
+      guidance: 先确认被测对象、测试范围与通过标准；缺被测对象时转人。
+      hard_stop: 需要访问未授权环境或写入生产数据时转人。
+    planning:
+      guidance: 选择一个测试技能；产物是测试用例与可复核的测试证据。
+    typed_validation:
+      guidance: 测试任务是类型化验证的正式落点；以测试执行证据为准，不以用例数量自述为准。
+  defect:
+    clarification:
+      guidance: 先确认复现步骤、影响范围与期望行为；无法复现时转人。
+      hard_stop: 需要修改声明仓库以外的系统或触碰生产数据时转人。
+    planning:
+      guidance: 首版可把复现、修复、回归合成一个任务，但验收条件必须分别写清。
+    typed_validation:
+      guidance: 必须有复现证据与回归证据；只有修复没有回归不算通过。
+
+# 程序性规则：执行侧读这里，不把规则交给模型。
+machine_rules:
+  retry_max: 2
+  rejection_replan_max: 2
+  stagnation_check_seconds: 300
