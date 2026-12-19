@@ -707,8 +707,8 @@ def s9_proposed_subtask() -> tuple[str, str]:
             if f"platform_id: {identifier}" not in body or "repo:" not in body:
                 return FAIL, f"正式任务未继承需求绑定: {t['id']}"
 
-        # 6. 等正式任务与父任务都到终态
-        _wait_for_task_done(identifier)
+        # 6. 等正式任务与父任务都到终态（正式任务可能因环境准备耗时超过十分钟）
+        _wait_for_task_done(identifier, timeout=POLL_TIMEOUT * 2)
         tasks = _board_get_tasks(identifier)
         keyed = [
             t for t in tasks
