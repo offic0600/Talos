@@ -39,6 +39,12 @@ _LEVEL_BY_ACTION = {
 #: 进程内已通知的 (任务号, 步骤号)。
 _notified: set[tuple[str, str]] = set()
 
+#: 已记过「无需求编号」跳过日志的任务号（同一进程只记一次）。
+_no_platform_logged: set[str] = set()
+
+#: 框架未加载的日志是否已记过；框架可用后复位，下次状态切换再记。
+_framework_unavailable_logged = False
+
 
 def dwell_seconds(task: dict, now: float) -> int:
     """当前状态已停留的秒数：取 created_at / started_at / last_event_at 的最大值。"""
@@ -86,9 +92,14 @@ def find_stagnant(tasks: list[dict], now: float, framework: Any) -> list[dict]:
 
 def check_stagnation(client: Any, framework: Any) -> int:
     """检测停滞并写平台评论，返回本次新通知条数。"""
+    global _framework_unavailable_logged
+
     if framework is None:
-        log_event("stagnation_skip", reason="framework_unavailable")
+        if not _framework_unavailable_logged:
+            log_event("stagnation_skip", reason="framework_unavailable")
+            _framework_unavailable_logged = True
         return 0
+    _framework_unavailable_logged = False
 
     now = time.time()
     hits = find_stagnant(get_stagnation_candidates(), now, framework)
@@ -101,7 +112,9 @@ def check_stagnation(client: Any, framework: Any) -> int:
 
         platform_id = hit["platform_id"]
         if not platform_id:
-            log_event("stagnation_skip", task_id=task_id, reason="no_platform_id")
+            if task_id not in _no_platform_logged:
+                log_event("stagnation_skip", task_id=task_id, reason="no_platform_id")
+                _no_platform_logged.add(task_id)
             continue
 
         try:
@@ -145,7 +158,11 @@ def check_stagnation(client: Any, framework: Any) -> int:
 
 def reset_notified() -> None:
     """清空进程内去重集合（仅供测试）。"""
+    global _framework_unavailable_logged
+
     _notified.clear()
+    _no_platform_logged.clear()
+    _framework_unavailable_logged = False
 
 
 def _has_stagnation_comment(comments: list[dict], task_id: str) -> bool:

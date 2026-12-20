@@ -283,6 +283,24 @@ class TestCheckStagnation:
                    and r["reason"] == "no_platform_id"
                    for r in _log_records())
 
+    def test_no_platform_id_skip_logged_once(self, tmp_path, monkeypatch):
+        conn, db_path = _make_db(tmp_path)
+        _patch_db(monkeypatch, db_path)
+        task_id = _insert_task(conn, body="没有绑定块的任务正文")
+        client = FakeFlowClient()
+        framework = load_delivery_framework()
+
+        assert check_stagnation(client, framework) == 0
+        assert check_stagnation(client, framework) == 0
+
+        skips = [r for r in _log_records()
+                 if r["kind"] == "stagnation_skip"
+                 and r.get("reason") == "no_platform_id"
+                 and r.get("task_id") == task_id]
+        assert len(skips) == 1
+        assert client.reads == []
+        assert client.saved == []
+
     def test_framework_none_does_nothing(self, tmp_path, monkeypatch):
         conn, db_path = _make_db(tmp_path)
         _patch_db(monkeypatch, db_path)
@@ -290,6 +308,19 @@ class TestCheckStagnation:
         client = FakeFlowClient()
 
         assert check_stagnation(client, None) == 0
+        assert client.reads == []
+        assert client.saved == []
+
+    def test_framework_unavailable_logged_once(self):
+        client = FakeFlowClient()
+
+        assert check_stagnation(client, None) == 0
+        assert check_stagnation(client, None) == 0
+
+        skips = [r for r in _log_records()
+                 if r["kind"] == "stagnation_skip"
+                 and r.get("reason") == "framework_unavailable"]
+        assert len(skips) == 1
         assert client.reads == []
         assert client.saved == []
 
