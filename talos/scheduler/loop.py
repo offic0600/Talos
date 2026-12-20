@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -63,7 +64,12 @@ _FINISHED_STATE_TYPES = frozenset({"completed", "canceled", "cancelled"})
 _FINISHED_STATE_NAMES = frozenset({"已完成", "已取消", "Duplicate"})
 
 #: 提案转正式任务时继承/合并的绑定字段（顺序固定）。
-_PROPOSAL_BINDING_FIELDS = ("platform_id", "platform_url", "repo", "tenant")
+_PROPOSAL_BINDING_FIELDS = ("platform_id", "platform_url", "repo", "tenant",
+                            "issue_type")
+
+#: 事项类型写进绑定块前的合法值形态：小写字母开头，只含小写字母、数字、下划线。
+#: 不满足就省略该行，避免换行或 YAML 特殊字符污染绑定块。
+_ISSUE_TYPE_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 #: 交付主框架加载成功只记一次日志（每轮 tick 都会加载）。
 _delivery_framework_logged = False
@@ -401,11 +407,12 @@ def plan_requirement(
 
         if round_no >= 1:
             tasks = _create_tasks(client, identifier, requirement, decision,
-                                  bindings, round_no=round_no)
+                                  bindings, round_no=round_no,
+                                  issue_type=issue_type)
         else:
             # 首次规划保持原有调用形态，行为不变。
             tasks = _create_tasks(client, identifier, requirement, decision,
-                                  bindings)
+                                  bindings, issue_type=issue_type)
         wb_key = f"{identifier}#r{round_no}" if round_no >= 1 else None
         writeback_planned(client, identifier, tasks[0]["task_id"] if tasks else "",
                           tasks, decision.get("reason", ""), key=wb_key)
@@ -815,7 +822,8 @@ def handle_proposal(
         # v1.3 R12: idempotency_key = <pid>#p<proposal_task_id>
         _create_tasks(client, platform_id, {"identifier": platform_id}, decision,
                       bindings,
-                      proposal_task_id=task_id)
+                      proposal_task_id=task_id,
+                      issue_type=bindings.get("issue_type", ""))
         _archive_task(task_id)
         log_event("planned", platform_id=platform_id, source="proposal")
     elif d == "discard":
@@ -894,14 +902,28 @@ def _create_tasks(
     bindings: dict,
     proposal_task_id: Optional[str] = None,
     round_no: int = 0,
+    issue_type: str = "",
 ) -> list[dict]:
     """Create tasks on the board (设计 §3.5). Returns list of created task dicts.
 
     When proposal_task_id is set (§3.7), idempotency_key uses
     '<platform_id>#p<proposal_task_id>' (v1.3 R12) instead of '<platform_id>#<n>'.
     When round_no ≥ 1 (验收退回重做), keys use '<pid>#r<N>' / '<pid>#r<N>-K'.
+
+    ``issue_type`` 非空时写进绑定块（tenant 之后），供执行器做类型化验证。
+    非法值（含换行、空格、大写等）省略该行并记 warn，绝不让脏值进入绑定块。
     """
     from hermes_cli.kanban_db import create_task
+
+    # 事项类型先校验一次：合法才写进每个任务的绑定块，非法只记一条 warn。
+    issue_type_line = ""
+    if issue_type:
+        if _ISSUE_TYPE_RE.match(issue_type):
+            issue_type_line = f"issue_type: {issue_type}"
+        else:
+            log_event("warn", platform_id=platform_id,
+                      msg="issue_type 非法，已省略该绑定行",
+                      issue_type=repr(issue_type))
 
     tasks_out = []
     decision_tasks = decision.get("tasks", [])
@@ -921,6 +943,9 @@ def _create_tasks(
             if "repo" in bindings:
                 binding_lines.append(f"repo: {bindings['repo']}")
             binding_lines.append(f"tenant: {bindings.get('tenant', FLOW_TEAM)}")
+            # 事项类型：位置固定在 tenant 之后、结尾 --- 之前。
+            if issue_type_line:
+                binding_lines.append(issue_type_line)
             # proposal_of if applicable
             binding_lines.append("---")
 

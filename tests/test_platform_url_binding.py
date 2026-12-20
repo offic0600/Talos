@@ -87,7 +87,7 @@ class TestPlatformUrlFromFlow:
         monkeypatch.setattr(loop, "_check_delivered", lambda client: None)
         monkeypatch.setattr(loop, "log_event", lambda kind, **kw: None)
 
-        def mock_create_tasks(client, pid, req, decision, bindings):
+        def mock_create_tasks(client, pid, req, decision, bindings, **kwargs):
             binding_lines = ["---talos---"]
             binding_lines.append(f"platform_id: {pid}")
             if "platform_url" in bindings:

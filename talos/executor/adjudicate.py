@@ -9,6 +9,7 @@ Its inputs are ONLY (I4):
 It does NOT read container-internal process state as authoritative.
 
 Check pipeline:
+  0. ``check_typed_validation`` — 测试任务必须声明验证必需且来源为证据账本
   1. ``check_result_file`` — result.json exists, valid JSON, schema=1, status≠failed
   2. ``check_artifacts`` — declared artifact files exist and meet min_bytes
   3. ``check_git_pushed`` — ls-remote confirms branch exists and sha matches
@@ -60,6 +61,8 @@ class Verdict:
     request_review: bool = False
     comments: list[str] = field(default_factory=list)
     metadata: dict = field(default_factory=dict)
+    # 本裁决不得走重试，必须直接转人工（如测试任务类型化验证未落实）。
+    force_block: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -74,6 +77,7 @@ class Verdict:
             "request_review": self.request_review,
             "comments": self.comments,
             "metadata": self.metadata,
+            "force_block": self.force_block,
         }
 
 
@@ -240,6 +244,30 @@ def check_verification(decl: Declaration, bundle: CollectedBundle) -> tuple[list
         # Unknown source — defect
         defects.append(f"未知验证来源: {source}")
         return problems, defects, []
+
+
+# ── 类型化验证硬校验（测试任务） ──────────────────────────────────────────
+
+def check_typed_validation(issue_type: str, decl: Declaration) -> str:
+    """测试任务的类型化验证硬校验。返回空串表示通过，否则返回问题描述。
+
+    只有 ``test_task`` 走这道校验：测试任务的声明必须「验证必需」且
+    「来源为证据账本」。其余三类事项完全不受影响。
+
+    只读技能声明，不看 result.json 的自述字段。
+    """
+    if issue_type != "test_task":
+        return ""
+
+    required = decl.verification.required
+    source = decl.verification.source
+    if required and source == "evidence":
+        return ""
+
+    return (
+        "类型化验证未落实：测试任务必须声明验证必需且以证据账本为准"
+        f"（当前 required={required}，source={source}）"
+    )
 
 
 # ── Zero model-call check (设计侧方案 1) ──────────────────────────────────
@@ -873,14 +901,19 @@ def adjudicate(
     decl: Declaration,
     *,
     platform_id: str = "",
+    issue_type: str = "",
 ) -> Verdict:
     """Run all checks and produce a Verdict (§6).
 
-    Check order: result_file → artifacts → git_pushed → verification → deliverables.
+    Check order: typed_validation → result_file → artifacts → git_pushed →
+    verification → deliverables.
     Verdict: error (checker_error) > unmet (problems) > degraded (defects) > pass.
 
     ``platform_id`` is the Flow issue identifier from the task's binding block
     (E1). It's passed to check_deliverables for platform_attachment verification.
+
+    ``issue_type`` 是事项类型（路由结果）。测试任务必须通过类型化验证硬校验，
+    不通过时直接判 unmet + force_block，不重试、转人工。
     """
     t0 = time.time()
 
@@ -916,6 +949,25 @@ def adjudicate(
                       extra={"sleep_s": sleep_s})
         except ValueError:
             pass
+
+    # 类型化验证硬校验：只针对测试任务，放在零次模型调用检查之后、
+    # 其他检查之前。不通过直接判 unmet + force_block，不进重试路径。
+    typed_problem = check_typed_validation(issue_type, decl)
+    if typed_problem:
+        verdict = Verdict(
+            status="unmet",
+            problems=[typed_problem],
+            force_block=True,
+            metadata={
+                "checks_run": ["typed_validation"],
+                "issue_type": issue_type,
+            },
+        )
+        log_event("adjudicated", task_id=task_id, run_id=run_id,
+                  duration_ms=(time.time() - t0) * 1000,
+                  extra={"verdict": "unmet", "reason": typed_problem,
+                         "force_block": True})
+        return verdict
 
     problems: list[str] = []
     defects: list[str] = list(model_call_defects)  # from check_model_calls

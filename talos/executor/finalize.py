@@ -12,6 +12,7 @@ Terminal state routing (§7 v2):
   degraded    → complete_task (metadata marks degraded_checks) → done
   unmet (<limit) → _record_task_failure → ready (requeue)
   unmet (≥limit) → _record_task_failure → blocked (kernel 断路)
+  unmet + force_block → block_task(kind=capability) → blocked（直接转人工，不重试）
   error       → _record_task_failure(error="校验器故障：…") → same as unmet
   result.status=blocked → _record_task_failure(error=summary) → same as unmet
 """
@@ -354,29 +355,46 @@ def finalize(
     elif verdict.status == "unmet":
         # → requeue (ready) or blocked (at limit) via _record_task_failure (§7 v2)
         # error = problems list or worker summary for status=blocked
-        if verdict.result_status == "blocked":
-            error_msg = verdict.summary[:500]
+        if verdict.force_block:
+            # 类型化验证未落实等硬校验失败：直接转人工，不重试、不消耗重试次数。
+            # 与 instance_not_started 同类，用 block_task 而不是 _record_task_failure。
+            error_msg = "; ".join(verdict.problems[:5])[:500]
+            try:
+                kb.block_task(
+                    conn, task_id,
+                    reason=error_msg,
+                    kind="capability",
+                )
+                kernel_ok = True
+                new_status = "blocked"
+            except Exception as e:
+                log_event("error", task_id=task_id, run_id=run_id,
+                          msg=f"block_task (force_block) failed: {e}")
+                new_status = "unknown"
         else:
-            error_msg = "; ".join(verdict.problems[:10])[:500]
-        try:
-            blocked = _record_task_failure(
-                conn, task_id, error_msg,
-                outcome="adjudication_unmet",
-                failure_limit=failure_limit,
-                release_claim=True,
-                end_run=True,
-                event_payload_extra={
-                    "verdict": verdict.status,
-                    "problems": verdict.problems,
-                    "run_id": run_id,
-                },
-            )
-            kernel_ok = True
-            new_status = "blocked" if blocked else "ready"
-        except Exception as e:
-            log_event("error", task_id=task_id, run_id=run_id,
-                      msg=f"_record_task_failure failed: {e}")
-            new_status = "unknown"
+            if verdict.result_status == "blocked":
+                error_msg = verdict.summary[:500]
+            else:
+                error_msg = "; ".join(verdict.problems[:10])[:500]
+            try:
+                blocked = _record_task_failure(
+                    conn, task_id, error_msg,
+                    outcome="adjudication_unmet",
+                    failure_limit=failure_limit,
+                    release_claim=True,
+                    end_run=True,
+                    event_payload_extra={
+                        "verdict": verdict.status,
+                        "problems": verdict.problems,
+                        "run_id": run_id,
+                    },
+                )
+                kernel_ok = True
+                new_status = "blocked" if blocked else "ready"
+            except Exception as e:
+                log_event("error", task_id=task_id, run_id=run_id,
+                          msg=f"_record_task_failure failed: {e}")
+                new_status = "unknown"
 
     elif verdict.status == "error":
         # Checker error → same path as unmet: _record_task_failure (§7 v2)
