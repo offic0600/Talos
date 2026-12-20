@@ -421,6 +421,131 @@ def get_latest_fingerprint(task_id: str) -> Optional[str]:
     return None
 
 
+# ── 重做轮次（第 4 阶段） ──────────────────────────────────────────────────
+# 幂等键后缀 → 轮次：裸数字 #1/#2 → 首轮 0；#rN、#rN-K → 第 N 轮；
+# #p<task_id> 为提案任务，始终归当前轮；#0 为人工占位，不参与轮次。
+
+_ROUND_KEY_RE = re.compile(r"^r(\d+)(?:-(\d+))?$")
+
+
+def _round_suffix(idempotency_key: str, platform_id: str) -> str:
+    """取幂等键去掉 '<platform_id>#' 前缀后的后缀；无法归属时返回空串。"""
+    key = idempotency_key or ""
+    if not key:
+        return ""
+    prefix = f"{platform_id}#" if platform_id else ""
+    if prefix and key.startswith(prefix):
+        return key[len(prefix):]
+    if key.startswith("#"):
+        # 也接受直接传后缀（如 "#r1"），便于纯函数单测与复用。
+        return key[1:]
+    return ""
+
+
+def _is_proposal_suffix(suffix: str) -> bool:
+    """提案任务后缀：p 开头且后面有任务号。"""
+    return suffix.startswith("p") and len(suffix) > 1
+
+
+def get_round_tasks(platform_id: str) -> list[dict]:
+    """返回该需求下非归档、非 #0 的任务，含最新一次运行的摘要。
+
+    摘要用于重做时把上一轮交付物交给模型；读取失败（旧测试库缺
+    task_runs 表）时按空摘要处理，不影响任务本身的读取。
+    """
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, title, status, idempotency_key, created_at "
+            "FROM tasks WHERE idempotency_key LIKE ? || '%' "
+            "AND idempotency_key NOT LIKE '%#0' AND status != 'archived' "
+            "ORDER BY idempotency_key, id",
+            (f"{platform_id}#",)
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = {
+                "id": row["id"],
+                "title": row["title"],
+                "status": row["status"],
+                "idempotency_key": row["idempotency_key"] or "",
+                "created_at": row["created_at"],
+                "last_summary": "",
+            }
+            try:
+                run = conn.execute(
+                    "SELECT summary FROM task_runs WHERE task_id = ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (row["id"],)
+                ).fetchone()
+                if run and run["summary"]:
+                    item["last_summary"] = run["summary"]
+            except sqlite3.OperationalError:
+                pass
+            result.append(item)
+        return result
+    finally:
+        conn.close()
+
+
+def parse_round_key(idempotency_key: str, platform_id: str) -> Optional[int]:
+    """解析轮次：#1..#n → 0；#rN、#rN-K → N；#p... / #0 / 无法解析 → None。"""
+    suffix = _round_suffix(idempotency_key, platform_id)
+    if not suffix:
+        return None
+    if suffix.isdigit():
+        # 首轮任务 #1..#n 归第 0 轮；#0 是人工占位，不参与轮次。
+        return 0 if int(suffix) > 0 else None
+    match = _ROUND_KEY_RE.match(suffix)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def current_round_number(tasks: list[dict], platform_id: str) -> int:
+    """非提案任务里解析出的最大轮次；没有 #rN 时为 0。"""
+    rounds: list[int] = []
+    for task in tasks:
+        suffix = _round_suffix(task.get("idempotency_key", ""), platform_id)
+        if _is_proposal_suffix(suffix):
+            continue
+        rnd = parse_round_key(task.get("idempotency_key", ""), platform_id)
+        if rnd is not None:
+            rounds.append(rnd)
+    return max(rounds) if rounds else 0
+
+
+def current_round_tasks(tasks: list[dict], platform_id: str) -> list[dict]:
+    """当前轮任务 + 所有 #p 提案任务；排除归档任务与 #0。"""
+    rnd = current_round_number(tasks, platform_id)
+    result: list[dict] = []
+    for task in tasks:
+        if task.get("status") == "archived":
+            continue
+        suffix = _round_suffix(task.get("idempotency_key", ""), platform_id)
+        if not suffix or suffix == "0":
+            continue
+        if _is_proposal_suffix(suffix):
+            result.append(task)
+            continue
+        if parse_round_key(task.get("idempotency_key", ""), platform_id) == rnd:
+            result.append(task)
+    return result
+
+
+def delivery_anchor(tasks: list[dict]) -> Optional[dict]:
+    """当前轮任务里幂等键字典序最小者；同键取任务 id 最小者。
+
+    锚点必须稳定：交付后再产生提案任务也不能换锚点，否则会重复交付评论。
+    """
+    if not tasks:
+        return None
+    return min(
+        tasks,
+        key=lambda t: (t.get("idempotency_key") or "", t.get("id") or ""),
+    )
+
+
 def get_latest_block_event_id(task_id: str) -> Optional[int]:
     """Get the latest block event id from task_events (v1.3 §3.6).
 

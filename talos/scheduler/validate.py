@@ -59,6 +59,7 @@ def validate(decision: dict, envelope: dict, clarification=None) -> None:
     if clarification is not None:
         V11_assumptions_present(decision, clarification)
         V12_actions_valid(decision, clarification)
+    V13_rejection_feedback_in_body(decision, envelope)
 
 
 def V1_is_valid_json_schema(decision: dict, envelope: dict) -> None:
@@ -270,3 +271,19 @@ def V12_actions_valid(decision: dict, clarification) -> None:
                 raise ValidationError(
                     "V12", f"task[{i}].actions[{j}]={action!r} 重复")
             seen.add(action)
+
+
+def V13_rejection_feedback_in_body(decision: dict, envelope: dict) -> None:
+    """V13: 重做（信封含 rejection）且 decision=plan 时，正文必须回应退回意见。
+
+    decision=human 允许模型判断无法重做，不强制正文。
+    """
+    if not envelope.get("rejection"):
+        return
+    if decision.get("decision") != "plan":
+        return
+    for i, task in enumerate(decision.get("tasks", [])):
+        body = task.get("body", "") or ""
+        if "## 本次退回意见" not in body:
+            raise ValidationError(
+                "V13", "重做任务正文缺少「## 本次退回意见」")

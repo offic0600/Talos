@@ -212,29 +212,34 @@ def writeback_planned(
     task_id: str,
     tasks: list[dict],
     reason: str,
+    key: Optional[str] = None,
 ) -> bool:
     """Write planned comment to Flow (§5).
 
+    key: 回写去重键，默认 platform_id。重做轮传 '<pid>#r<N>'，让每一轮
+    都有独立的「已规划」标记与状态写入，不会被首轮标记吞掉。
+
     Returns True on success, False on failure (will retry next tick).
     """
-    if has_writeback_marker(task_id, "planned", platform_id):
+    wb_key = key if key is not None else platform_id
+    if has_writeback_marker(task_id, "planned", wb_key):
         return True  # Already done
 
     titles = "; ".join(f"{t.get('title', '')} ({t.get('task_id', '')})" for t in tasks)
     body = f"[Talos] 已规划 {len(tasks)} 个任务：{titles}；理由：{reason}"
 
     # 重试路径：上次已写入但回执丢失时，远端核对后直接记完成
-    if _recover_existing_writeback(client, platform_id, task_id, "planned", platform_id, body):
+    if _recover_existing_writeback(client, platform_id, task_id, "planned", wb_key, body):
         if FLOW_STATE_WRITE:
             _try_state_write(client, platform_id, "进行中")
         return True
 
     # I19: record pending writeback with full text before attempting Flow
-    _record_pending_writeback(task_id, "planned", platform_id, body)
+    _record_pending_writeback(task_id, "planned", wb_key, body)
 
     try:
         client.save_comment_sync(platform_id, body)
-        _record_writeback(task_id, "planned", platform_id)
+        _record_writeback(task_id, "planned", wb_key)
         if FLOW_STATE_WRITE:
             _try_state_write(client, platform_id, "进行中")
         log_event("writeback_ok", writeback_kind="planned", platform_id=platform_id)
@@ -242,7 +247,7 @@ def writeback_planned(
     except Exception as e:
         # 写入抛异常但远端已有同文（上游已落库、回执丢失）→ 视为成功
         if _comment_exists_on_flow(client, platform_id, body):
-            _record_writeback(task_id, "planned", platform_id)
+            _record_writeback(task_id, "planned", wb_key)
             if FLOW_STATE_WRITE:
                 _try_state_write(client, platform_id, "进行中")
             log_event("writeback_ok", writeback_kind="planned",

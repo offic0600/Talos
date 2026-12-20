@@ -30,12 +30,15 @@ from talos.scheduler.flow import SchedulerFlowClient, run_async
 from talos.scheduler.board import (
     board_has_tasks,
     board_has_real_tasks,
+    current_round_tasks,
+    delivery_anchor,
     get_blocked_tasks,
     get_existing_tasks,
     get_latest_block_event_id,
     get_latest_fingerprint,
     get_placeholder_task,
     get_roster,
+    get_round_tasks,
     get_task,
     get_task_comments,
     get_triage_tasks,
@@ -44,6 +47,7 @@ from talos.scheduler.board import (
     requirements_all_done,
 )
 from talos.executor.declarations import parse_binding_block
+from talos.scheduler.rejection import check_rejections
 from talos.scheduler.stagnation import check_stagnation
 from talos.scheduler.validate import validate, ValidationError
 from talos.scheduler.writeback import (
@@ -228,7 +232,13 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
     except Exception as e:
         log_event("error", msg=f"stagnation check failed: {e}")
 
-    # 5. Writeback delivered
+    # 5. 验收退回检测与重做（只读看板；平台写入走既有回写函数）
+    try:
+        check_rejections(client, reqs, roster, policy, delivery_fw)
+    except Exception as e:
+        log_event("error", msg=f"rejection check failed: {e}")
+
+    # 6. Writeback delivered
     # Check all requirements that might be all-done
     # (simplified: scan existing tasks for done patterns)
     _check_delivered(client)
@@ -260,8 +270,14 @@ def plan_requirement(
     roster: list[dict],
     issue_type: str = "",
     delivery_fw: Any = None,
+    rejection: Optional[dict] = None,
+    round_no: int = 0,
 ) -> str:
-    """Plan one requirement (设计 §3.2). Returns 'plan' | 'human'."""
+    """Plan one requirement (设计 §3.2). Returns 'plan' | 'human'.
+
+    rejection / round_no 非默认值时表示验收退回后的重做：信封带上退回意见，
+    任务幂等键使用 #rN 后缀，回写标记按轮次独立。
+    """
     identifier = requirement.get("identifier", "")
     clarification = delivery_fw.clarification if delivery_fw is not None else None
 
@@ -284,6 +300,7 @@ def plan_requirement(
         roster=roster,
         existing_tasks=existing,
         delivery=delivery,
+        rejection=rejection,
     )
 
     # Call model
@@ -382,10 +399,21 @@ def plan_requirement(
                                   summary, needed)
             return "human"
 
-        tasks = _create_tasks(client, identifier, requirement, decision, bindings)
+        if round_no >= 1:
+            tasks = _create_tasks(client, identifier, requirement, decision,
+                                  bindings, round_no=round_no)
+        else:
+            # 首次规划保持原有调用形态，行为不变。
+            tasks = _create_tasks(client, identifier, requirement, decision,
+                                  bindings)
+        wb_key = f"{identifier}#r{round_no}" if round_no >= 1 else None
         writeback_planned(client, identifier, tasks[0]["task_id"] if tasks else "",
-                          tasks, decision.get("reason", ""))
-        log_event("planned", platform_id=identifier, task_count=len(tasks))
+                          tasks, decision.get("reason", ""), key=wb_key)
+        log_event("planned", platform_id=identifier, task_count=len(tasks),
+                  round_no=round_no)
+        if round_no >= 1:
+            log_event("replanned", platform_id=identifier, round=round_no,
+                      task_count=len(tasks))
         return "plan"
     elif decision.get("decision") == "human":
         hi = decision.get("human_intervention", {})
@@ -865,11 +893,13 @@ def _create_tasks(
     decision: dict,
     bindings: dict,
     proposal_task_id: Optional[str] = None,
+    round_no: int = 0,
 ) -> list[dict]:
     """Create tasks on the board (设计 §3.5). Returns list of created task dicts.
 
     When proposal_task_id is set (§3.7), idempotency_key uses
     '<platform_id>#p<proposal_task_id>' (v1.3 R12) instead of '<platform_id>#<n>'.
+    When round_no ≥ 1 (验收退回重做), keys use '<pid>#r<N>' / '<pid>#r<N>-K'.
     """
     from hermes_cli.kanban_db import create_task
 
@@ -903,6 +933,9 @@ def _create_tasks(
             # v1.3 R12: proposal tasks use <pid>#p<proposal_task_id>
             if proposal_task_id is not None:
                 idempotency_key = f"{platform_id}#p{proposal_task_id}"
+            elif round_no >= 1:
+                idempotency_key = (f"{platform_id}#r{round_no}" if n == 1
+                                   else f"{platform_id}#r{round_no}-{n}")
             else:
                 idempotency_key = f"{platform_id}#{n}"
 
@@ -1223,7 +1256,7 @@ def _check_delivered(client: SchedulerFlowClient) -> None:
     Reads artifacts from task_runs.summary (E6 writes '已验证制品：' block).
     Does NOT read executor archive directories.
     """
-    from talos.scheduler.board import _connect, get_existing_tasks
+    from talos.scheduler.board import _connect
     try:
         conn = _connect()
         rows = conn.execute(
@@ -1236,86 +1269,75 @@ def _check_delivered(client: SchedulerFlowClient) -> None:
 
         for row in rows:
             pid = row["pid"]
-            if pid and requirements_all_done(pid):
-                tasks = get_existing_tasks(pid)
-                if tasks:
-                    # Collect artifacts from ALL non-archived, non-#0 tasks' summaries
-                    # (same scope as requirements_all_done: excludes archived and #0)
-                    all_artifacts = []
-                    missing = []
-                    for t in tasks:
-                        if t["status"] == "archived":
-                            continue
-                        # Skip #0 placeholder tasks (same scope as requirements_all_done)
-                        idem = t.get("idempotency_key", "")
-                        if idem and idem.endswith("#0"):
-                            continue
-                        # Read the latest run summary for this task
-                        tconn = _connect()
-                        r = tconn.execute(
-                            "SELECT summary FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
-                            (t["task_id"],)
-                        ).fetchone()
-                        tconn.close()
-                        if r and r["summary"]:
-                            arts = _read_artifacts_from_summary(r["summary"])
-                            if arts:
-                                all_artifacts.extend(arts)
-                            else:
-                                missing.append(t["task_id"])
-                        else:
-                            missing.append(t["task_id"])
+            if not pid or not requirements_all_done(pid):
+                continue
+            # 只汇总当前轮的制品；旧轮任务保留在看板上，不并入本次交付。
+            tasks = get_round_tasks(pid)
+            scoped = current_round_tasks(tasks, pid)
+            anchor = delivery_anchor(scoped)
+            if not scoped or anchor is None:
+                continue
 
-                    if missing:
-                        # 二.1: check if alert already written for this requirement
-                        from talos.scheduler.board import get_task_comments as _get_comments
-                        _task_id_for_alert = tasks[0]["task_id"]
-                        _existing_comments = _get_comments(_task_id_for_alert)
-                        _alert_marker = "[调度器] 交付回写缺制品"
-                        if any(_alert_marker in c for c in _existing_comments):
-                            # Alert already written — skip silently
-                            continue
-                        # Check if 300s have passed since first failure
-                        # First failure time = earliest task completion time
-                        _first_done_ts = None
-                        for t in tasks:
-                            if t["status"] == "archived":
-                                continue
-                            _tconn = _connect()
-                            _r = _tconn.execute(
-                                "SELECT ended_at FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
-                                "ORDER BY ended_at ASC LIMIT 1",
-                                (t["task_id"],)
-                            ).fetchone()
-                            _tconn.close()
-                            if _r and _r["ended_at"]:
-                                if _first_done_ts is None or _r["ended_at"] < _first_done_ts:
-                                    _first_done_ts = _r["ended_at"]
-                        if _first_done_ts is not None:
-                            _elapsed = time.time() - _first_done_ts
-                            if _elapsed >= 300:
-                                # Write alert comment and stop retrying
-                                from hermes_cli.kanban_db import add_comment as _add_comment
-                                _alert_body = "[调度器] 交付回写缺制品，需人工核对"
-                                try:
-                                    _aconn = _connect()
-                                    _add_comment(_aconn, _task_id_for_alert,
-                                                 SCHEDULER_AUTHOR, _alert_body)
-                                    _aconn.close()
-                                    log_event("warn", platform_id=pid,
-                                              msg=f"writeback_delivered: alert written for missing artifacts after {int(_elapsed)}s")
-                                except Exception as ae:
-                                    log_event("error", msg=f"failed to write delivered alert: {ae}")
-                                continue
-                        log_event(
-                            "error",
-                            msg=f"writeback_delivered: tasks with no artifacts in summary: {missing}, "
-                                f"skipping comment (will retry next tick)",
-                            platform_id=pid,
-                        )
+            all_artifacts = []
+            missing = []
+            for t in scoped:
+                summary = t.get("last_summary") or ""
+                if summary:
+                    arts = _read_artifacts_from_summary(summary)
+                    if arts:
+                        all_artifacts.extend(arts)
+                    else:
+                        missing.append(t["id"])
+                else:
+                    missing.append(t["id"])
+
+            if missing:
+                # 二.1: check if alert already written for this requirement
+                from talos.scheduler.board import get_task_comments as _get_comments
+                _task_id_for_alert = anchor["id"]
+                _existing_comments = _get_comments(_task_id_for_alert)
+                _alert_marker = "[调度器] 交付回写缺制品"
+                if any(_alert_marker in c for c in _existing_comments):
+                    # Alert already written — skip silently
+                    continue
+                # Check if 300s have passed since first failure
+                # First failure time = earliest task completion time
+                _first_done_ts = None
+                for t in scoped:
+                    _tconn = _connect()
+                    _r = _tconn.execute(
+                        "SELECT ended_at FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
+                        "ORDER BY ended_at ASC LIMIT 1",
+                        (t["id"],)
+                    ).fetchone()
+                    _tconn.close()
+                    if _r and _r["ended_at"]:
+                        if _first_done_ts is None or _r["ended_at"] < _first_done_ts:
+                            _first_done_ts = _r["ended_at"]
+                if _first_done_ts is not None:
+                    _elapsed = time.time() - _first_done_ts
+                    if _elapsed >= 300:
+                        # Write alert comment and stop retrying
+                        from hermes_cli.kanban_db import add_comment as _add_comment
+                        _alert_body = "[调度器] 交付回写缺制品，需人工核对"
+                        try:
+                            _aconn = _connect()
+                            _add_comment(_aconn, _task_id_for_alert,
+                                         SCHEDULER_AUTHOR, _alert_body)
+                            _aconn.close()
+                            log_event("warn", platform_id=pid,
+                                      msg=f"writeback_delivered: alert written for missing artifacts after {int(_elapsed)}s")
+                        except Exception as ae:
+                            log_event("error", msg=f"failed to write delivered alert: {ae}")
                         continue
+                log_event(
+                    "error",
+                    msg=f"writeback_delivered: tasks with no artifacts in summary: {missing}, "
+                        f"skipping comment (will retry next tick)",
+                    platform_id=pid,
+                )
+                continue
 
-                    task_id = tasks[0]["task_id"]
-                    writeback_delivered(client, pid, task_id, all_artifacts)
+            writeback_delivered(client, pid, anchor["id"], all_artifacts)
     except Exception as e:
         log_event("error", msg=f"_check_delivered failed: {e}")

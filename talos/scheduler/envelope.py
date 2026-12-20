@@ -20,6 +20,7 @@ def build_envelope(
     blocked: Optional[dict] = None,
     proposal: Optional[dict] = None,
     delivery: Optional[dict] = None,
+    rejection: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Build the input envelope for the LLM (提示词 v1 §2).
 
@@ -59,6 +60,8 @@ def build_envelope(
         envelope["proposal"] = proposal
     if delivery:
         envelope["delivery"] = delivery
+    if rejection:
+        envelope["rejection"] = rejection
 
     return envelope
 
