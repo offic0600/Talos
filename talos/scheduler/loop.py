@@ -44,6 +44,7 @@ from talos.scheduler.board import (
     requirements_all_done,
 )
 from talos.executor.declarations import parse_binding_block
+from talos.scheduler.stagnation import check_stagnation
 from talos.scheduler.validate import validate, ValidationError
 from talos.scheduler.writeback import (
     writeback_blocked,
@@ -221,7 +222,13 @@ def tick(client: Optional[SchedulerFlowClient] = None) -> None:
         except Exception as e:
             log_event("error", msg=f"blocked task {task.get('id', '?')} failed: {e}")
 
-    # 4. Writeback delivered
+    # 4. Stagnation detection — notification only (does not touch the board)
+    try:
+        check_stagnation(client, delivery_fw)
+    except Exception as e:
+        log_event("error", msg=f"stagnation check failed: {e}")
+
+    # 5. Writeback delivered
     # Check all requirements that might be all-done
     # (simplified: scan existing tasks for done patterns)
     _check_delivered(client)

@@ -9,6 +9,7 @@ This module provides:
   - get_blocked_tasks(): scheduler-created blocked tasks
   - requirements_all_done(platform_id): check if all tasks for a requirement are done
   - get_task_comments(task_id): read comments for writeback tracking (I20)
+  - get_stagnation_candidates(): tasks in triage/running plus last dwell-reset event
 """
 from __future__ import annotations
 
@@ -236,6 +237,44 @@ def get_existing_tasks(platform_id: str) -> list[dict]:
                 "idempotency_key": row["idempotency_key"] if row["idempotency_key"] else "",
             })
         return result
+    finally:
+        conn.close()
+
+
+#: 会重置停滞停留起点的事件类型（见 talos.scheduler.stagnation）。
+STAGNATION_EVENT_KINDS = ("status", "blocked", "promoted", "reclaimed", "unblocked")
+
+
+def get_stagnation_candidates() -> list[dict]:
+    """Read-only: tasks in triage/running with their latest dwell-reset event.
+
+    ``last_event_at`` is the newest ``task_events.created_at`` among
+    STAGNATION_EVENT_KINDS, or None when the task has no such event.
+    """
+    conn = _connect()
+    try:
+        placeholders = ", ".join("?" for _ in STAGNATION_EVENT_KINDS)
+        rows = conn.execute(
+            "SELECT t.id, t.title, t.status, t.body, t.created_at, t.started_at, "
+            "t.idempotency_key, "
+            "(SELECT MAX(e.created_at) FROM task_events e "
+            f" WHERE e.task_id = t.id AND e.kind IN ({placeholders})) AS last_event_at "
+            "FROM tasks t WHERE t.status IN ('triage', 'running')",
+            STAGNATION_EVENT_KINDS,
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "status": row["status"],
+                "body": row["body"] or "",
+                "created_at": row["created_at"],
+                "started_at": row["started_at"],
+                "idempotency_key": row["idempotency_key"] or "",
+                "last_event_at": row["last_event_at"],
+            }
+            for row in rows
+        ]
     finally:
         conn.close()
 
